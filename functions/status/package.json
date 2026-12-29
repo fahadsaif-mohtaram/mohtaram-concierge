@@ -1,0 +1,9 @@
+{
+	"name": "status",
+	"version": "1.0.0",
+	"main": "index.js",
+	"author": "Mohtaram",
+	"dependencies": {
+		"zcatalyst-sdk-node": "^3.4.0"
+	}
+}

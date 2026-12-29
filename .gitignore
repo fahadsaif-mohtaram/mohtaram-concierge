@@ -1,0 +1,5 @@
+node_modules/
+.catalyst/
+.build/
+*.log
+.env

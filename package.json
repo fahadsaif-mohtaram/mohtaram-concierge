@@ -1,0 +1,5 @@
+{
+	"name": "mohtaram-concierge",
+	"private": true,
+	"scripts": { "test": "node --test test/flow.test.js" }
+}
