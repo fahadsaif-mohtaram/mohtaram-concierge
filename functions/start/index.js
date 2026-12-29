@@ -18,6 +18,18 @@ async function activeRuns(app) {
   }
 }
 
+// Queue the background job. The SDK bundled by the Catalyst console (2.2.1) has no job scheduling
+// helper, so fall back to the same API call the newer SDK makes.
+async function submitJob(app, meta) {
+  if (typeof app.jobScheduling === 'function') return app.jobScheduling().JOB.submitJob(meta);
+  const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+  const resp = await new AuthorizedHttpClient(app).send({
+    method: 'POST', path: '/job_scheduling/job', data: Object.assign({ source_type: 'API' }, meta),
+    type: 'json', catalyst: true, track: true, user: 'admin'
+  });
+  return resp.data.data;
+}
+
 module.exports = async (req, res) => {
   if (cors(req, res)) return;
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'Use POST.' });
@@ -48,7 +60,7 @@ module.exports = async (req, res) => {
       run_ref: runRef, kind: 'progress', step: 'received',
       line: 'Your answers are in. The stylist is starting.'
     });
-    await app.jobScheduling().JOB.submitJob({
+    await submitJob(app, {
       job_name: 'run_' + runRef.slice(0, 8),
       jobpool_name: 'stylist',
       target_type: 'Function',

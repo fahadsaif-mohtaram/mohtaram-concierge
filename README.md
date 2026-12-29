@@ -33,7 +33,18 @@ The playbook the stylist reasons from is `functions/work/prompt.js`. Change the 
 
 Do not switch on Catalyst's Authorized Domains for these functions as well: the CORS header would be sent twice and browsers refuse that.
 
-## Deploying (not yet done, and these steps are untested)
+## How it was deployed (30 Dec 2026)
+
+The functions were created in the Catalyst console's own editor (Serverless → Functions → Create Function → Editor, Node 24, "Default Template with Catalyst SDK"), each as a single `index.js` with its helper files inlined. Function IDs: `start` 188489000000014095, `status` 188489000000014100, `work` 188489000000014104. When this repository changes, the console copy has to be updated by hand until a CLI token exists for a pipeline.
+
+Two things learned on the way:
+
+- The console template bundles SDK 2.2.1, which has no job scheduling helper. `start` falls back to the same API call the newer SDK makes.
+- A browser preflight (OPTIONS) does not get through to the function, so the page must send the POST as a simple request: `Content-Type: text/plain` with the JSON as the body. `start` parses the body as JSON whatever the content type.
+
+Checked on Catalyst from a mohtaram.com page: `start` returned 202 and a run reference, the job ran `work` within a second, `work` wrote its progress lines and then failed because `ANTHROPIC_API_KEY` is not set yet, and `status` reported the failed run with its progress lines.
+
+## Deploying with the CLI (untested)
 
 ```
 npm install -g zcatalyst-cli
