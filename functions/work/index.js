@@ -22,7 +22,8 @@ function extractJson(text) {
 }
 
 async function askClaude(profile, fetchImpl) {
-  const key = process.env.ANTHROPIC_API_KEY;
+  const raw = process.env.ANTHROPIC_API_KEY || '';
+  const key = raw.trim().replace(/^["']+|["']+$/g, ''); // forgive pasted spaces and quotes
   if (!key) throw new Error('ANTHROPIC_API_KEY is not set on the work function.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 240000);
@@ -40,7 +41,11 @@ async function askClaude(profile, fetchImpl) {
     });
     const data = await response.json();
     if (!response.ok) {
-      throw new Error('Claude API ' + response.status + ': ' + ((data && data.error && data.error.message) || 'request failed'));
+      // On a rejected key, record its shape (never the key itself) so the cause can be seen.
+      const shape = response.status === 401
+        ? ' (key check: starts with sk-ant- ' + /^sk-ant-/.test(key) + ', length ' + key.length + ', spaces or quotes as pasted ' + (raw !== key) + ')'
+        : '';
+      throw new Error('Claude API ' + response.status + ': ' + ((data && data.error && data.error.message) || 'request failed') + shape);
     }
     const text = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
     return extractJson(text);
