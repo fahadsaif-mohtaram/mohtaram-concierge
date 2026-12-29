@@ -48,7 +48,15 @@ async function askClaude(profile, fetchImpl) {
       throw new Error('Claude API ' + response.status + ': ' + ((data && data.error && data.error.message) || 'request failed') + shape);
     }
     const text = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
-    return extractJson(text);
+    try {
+      return extractJson(text);
+    } catch (e) {
+      // Say what came back instead, so a bad answer can be diagnosed from the runs table.
+      throw new Error(e.message + ' (stop_reason ' + data.stop_reason + ', blocks ' +
+        (data.content || []).map((c) => c.type).join('+') + ', model ' + data.model +
+        ', stop_details ' + JSON.stringify(data.stop_details || null) +
+        ', output tokens ' + (data.usage && data.usage.output_tokens) + ', text starts: ' + text.slice(0, 200) + ' ... ends: ' + text.slice(-400) + ')');
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -81,7 +89,7 @@ async function run(app, runRef, fetchImpl) {
     for (const look of looks) {
       await events.insertRow({ run_ref: runRef, kind: 'look', step: String(look.track || 'look').slice(0, 60), detail: clip(look) });
     }
-    const trace = Array.isArray(answer.trace) ? answer.trace : [];
+    const trace = Array.isArray(answer.notes) ? answer.notes : (Array.isArray(answer.trace) ? answer.trace : []);
     for (let i = 0; i < trace.length; i += 8) {
       await events.insertRow({ run_ref: runRef, kind: 'trace', step: 'trace', detail: clip(trace.slice(i, i + 8)) });
     }
