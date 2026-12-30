@@ -4,7 +4,8 @@
 // 2. action "pick": the client chose a look; the lead and the atelier are told.
 // No cloth lookup, no prices, no renders yet.
 const catalyst = require('zcatalyst-sdk-node');
-const { PLAYBOOK, userMessage } = require('./prompt');
+const { PLAYBOOK, userMessage, playbookWithBook, CHOOSER } = require('./prompt');
+const { loadPricing, syncCloth, loadVocab, candidates, clothLine, clothCard } = require('./cloth');
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -30,7 +31,7 @@ function extractJson(text) {
 }
 
 // One request to Claude. Throws an error with .again = true when a second try is worth making.
-async function callClaude(profile, fetchImpl, usage) {
+async function callClaude(ask, fetchImpl, usage) {
   const raw = process.env.ANTHROPIC_API_KEY || '';
   const key = raw.trim().replace(/^["']+|["']+$/g, ''); // forgive pasted spaces and quotes
   if (!key) throw new Error('ANTHROPIC_API_KEY is not set on the work function.');
@@ -45,9 +46,9 @@ async function callClaude(profile, fetchImpl, usage) {
         headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
         body: JSON.stringify({
           model: MODEL,
-          max_tokens: 6000,
-          system: PLAYBOOK,
-          messages: [{ role: 'user', content: userMessage(profile) }]
+          max_tokens: ask.maxTokens || 6000,
+          system: ask.system,
+          messages: [{ role: 'user', content: ask.user }]
         })
       });
     } catch (e) {
@@ -72,7 +73,7 @@ async function callClaude(profile, fetchImpl, usage) {
     const text = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
     try {
       const answer = extractJson(text);
-      if (!Array.isArray(answer.looks) || !answer.looks.length) throw new Error('The stylist returned no looks.');
+      if (ask.check) ask.check(answer);
       return answer;
     } catch (e) {
       // Say what came back instead, so a bad answer can be diagnosed from the runs table.
@@ -89,12 +90,12 @@ async function callClaude(profile, fetchImpl, usage) {
 }
 
 // Ask once; if the answer was refused, cut short or unreadable, or the API was busy, ask one more time.
-async function askClaude(profile, fetchImpl, usage, wait) {
+async function askClaude(ask, fetchImpl, usage, wait) {
   let first = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     usage.tries = attempt;
     try {
-      return await callClaude(profile, fetchImpl, usage);
+      return await callClaude(ask, fetchImpl, usage);
     } catch (e) {
       if (!e.again || attempt === 2) {
         if (first) e.message += ' | first try: ' + first.slice(0, 600);
@@ -107,10 +108,78 @@ async function askClaude(profile, fetchImpl, usage, wait) {
   throw new Error('unreachable');
 }
 
+// ---------- real cloth for the looks ----------
+const MAIN = ['suit2', 'suit3', 'sherwani', 'jacket', 'coat', 'kameez_shalwar', 'kurta'];
+const hasCloth = (p) => p && p.garment && p.garment !== 'none' && p.cloth_brief && typeof p.cloth_brief === 'object';
+
+// Pull candidates for every piece, let the stylist choose, and write the chosen cloth, its picture and its price onto the looks.
+async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
+  const cfg = await loadPricing(app); // null: nothing is priced and there is no lead band
+  const leadLoose = cfg && cfg.lead_landed && cfg.loose_multiple ? cfg.lead_landed * cfg.loose_multiple : 0;
+  const pools = []; // one entry per piece that takes cloth: {look, piece, lead:[...], finer:[...]}
+  for (let li = 0; li < answer.looks.length; li += 1) {
+    const pieces = Array.isArray(answer.looks[li].pieces) ? answer.looks[li].pieces : [];
+    let main = pieces.findIndex((p) => hasCloth(p) && MAIN.includes(p.garment));
+    if (main < 0) main = pieces.findIndex(hasCloth);
+    answer.looks[li].main_piece = main;
+    for (let pi = 0; pi < pieces.length; pi += 1) {
+      if (!hasCloth(pieces[pi])) continue;
+      const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
+      const finer = pi === main ? await candidates(app, pieces[pi].cloth_brief, vocab, 'finer', 8, leadLoose) : [];
+      if (lead.length || finer.length) pools.push({ look: li, piece: pi, lead: lead.length ? lead : finer, finer: lead.length ? finer : [] });
+    }
+  }
+  if (!pools.length) throw new Error('no cloth in the book answered the briefs');
+  const lines = ['The client, in your words: ' + (answer.reading || ''), ''];
+  answer.looks.forEach((l, li) => {
+    lines.push('LOOK ' + li + ': ' + (l.title || '') + ' (' + (l.track || '') + '). ' + (l.why || ''));
+    for (const pool of pools.filter((x) => x.look === li)) {
+      const p = l.pieces[pool.piece];
+      lines.push('  PIECE ' + pool.piece + ': ' + (p.piece || '') + '. You asked for: ' + (p.cloth || '') + (p.cut ? '. Cut: ' + p.cut : ''));
+      pool.lead.forEach((c) => lines.push('    ' + clothLine(c)));
+      if (pool.finer.length) { lines.push('    Finer cloths for this piece (step-ups only):'); pool.finer.forEach((c) => lines.push('    ' + clothLine(c))); }
+    }
+    lines.push('');
+  });
+  const pick = await askClaude({
+    system: CHOOSER, user: lines.join('\n') + '\nReturn the JSON object only.', maxTokens: 3000,
+    check: (a) => { if (!Array.isArray(a.choices) || !a.choices.length) throw new Error('The stylist chose no cloth.'); }
+  }, fetchImpl, usage, 2000);
+  let chosen = 0;
+  for (const ch of pick.choices) {
+    const pool = pools.find((x) => x.look === Number(ch.look) && x.piece === Number(ch.piece));
+    const c = pool && pool.lead.find((x) => x.sku === String(ch.sku || ''));
+    if (!c) continue;
+    const p = answer.looks[pool.look].pieces[pool.piece];
+    if (ch.cloth) p.cloth = String(ch.cloth).slice(0, 160);
+    p.fabric = clothCard(c, p.garment, cfg);
+    chosen += 1;
+  }
+  if (!chosen) throw new Error('none of the chosen codes were in the lists given');
+  answer.looks.forEach((l, li) => {
+    const main = l.pieces && l.pieces[l.main_piece];
+    const pool = pools.find((x) => x.look === li && x.piece === l.main_piece);
+    const ups = [];
+    for (const u of (Array.isArray(pick.step_ups) ? pick.step_ups : [])) {
+      const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
+      if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku)) {
+        const card = clothCard(c, main.garment, cfg);
+        ups.push({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price });
+      }
+    }
+    l.step_ups = ups;
+    const priced = (l.pieces || []).filter((p) => p.fabric && p.fabric.price > 0);
+    l.total = priced.reduce((t, p) => t + p.fabric.price, 0);
+    l.unpriced = (l.pieces || []).filter((p) => p.fabric && !(p.fabric.price > 0)).length;
+    (l.pieces || []).forEach((p) => { delete p.cloth_brief; });
+  });
+}
+
 // ---------- telling the atelier ----------
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const TRACK = { brief: 'from the client\'s answers', eye: 'our eye', fork: 'a fork' };
+const rupees = (n) => 'Rs ' + Number(n || 0).toLocaleString('en-US');
 const today = () => new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: process.env.PROJECT_TZ || 'Asia/Karachi' });
 
 // The facts of a run as label and value pairs, used for the CRM text and for the email.
@@ -138,8 +207,9 @@ function briefText(row, profile, answer, runRef) {
   out.push('', 'Looks shown:');
   (answer.looks || []).slice(0, 4).forEach((l, i) => {
     out.push((i + 1) + '. ' + (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + l.differs_by : '') + ')' + (l.why ? ': ' + l.why : ''));
-    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.cut].filter(Boolean).join('; ')));
-    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [x.cloth, x.caption].filter(Boolean).join(': ')));
+    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
+    if (l.total) out.push('   priced pieces come to ' + rupees(l.total));
+    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')));
   });
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   if (q.length) { out.push('', 'Where the stylist was least sure:'); q.forEach((x) => out.push('- ' + x)); }
@@ -151,8 +221,9 @@ function briefHtml(row, profile, answer, runRef, leadId) {
   const rows = cardLines(row, profile).map(([k, v]) => '<tr><td style="padding:2px 14px 2px 0;color:#777;vertical-align:top;white-space:nowrap">' + esc(k) + '</td><td style="padding:2px 0">' + esc(v) + '</td></tr>').join('');
   const looks = (answer.looks || []).slice(0, 4).map((l, i) =>
     '<p style="margin:14px 0 4px"><b>' + (i + 1) + '. ' + esc(l.title) + '</b> <span style="color:#777">(' + esc(TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + esc(l.differs_by) : '') + ')</span><br>' + esc(l.why) + '</p><ul style="margin:0 0 0 18px;padding:0">' +
-    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
-    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([x.cloth, x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>').join('');
+    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
+    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
+    (l.total ? '<p style="margin:4px 0 0;color:#555">Priced pieces come to ' + rupees(l.total) + (l.unpriced ? '; ' + l.unpriced + ' more priced at the consultation' : '') + '.</p>' : '')).join('');
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   return '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px">' +
     '<p>A client has just finished a Concierge stylist consultation on the website. The looks below were shown to the client straight away.</p>' +
@@ -161,7 +232,7 @@ function briefHtml(row, profile, answer, runRef, leadId) {
     (answer.reading ? '<p><b>The stylist\'s reading.</b> ' + esc(answer.reading) + '</p>' : '') +
     '<p style="margin-bottom:0"><b>Looks shown</b></p>' + looks +
     (q.length ? '<p style="margin:16px 0 4px"><b>Where the stylist was least sure</b> (your correction improves the next run)</p><ul style="margin:0 0 0 18px;padding:0">' + q.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') +
-    '<p style="color:#777;font-size:12px;margin-top:18px">Run ' + esc(runRef) + '. Cloth is described by type and weight; no price was shown. You will get a second note if the client chooses a look.</p></div>';
+    '<p style="color:#777;font-size:12px;margin-top:18px">Run ' + esc(runRef) + '. Prices are by the house formula and are shown to the client only for the look chosen. You will get a second note if the client chooses a look.</p></div>';
 }
 
 // Sign-in headers for Zoho CRM from the Catalyst connection. The console's bundled SDK has no helper for this.
@@ -320,13 +391,24 @@ async function run(app, runRef, fetchImpl, wait) {
     profile = JSON.parse(row.profile);
     await say('gates', 'Checking the date, the season and anything you ruled out.');
     await say('reasoning', 'Weighing the occasion, your taste and what will flatter you.');
-    answer = await askClaude(profile, fetchImpl, usage, wait);
+    const vocab = await loadVocab(app); // null until the cloth book has been synced
+    answer = await askClaude({
+      system: vocab ? playbookWithBook(vocab) : PLAYBOOK, user: userMessage(profile),
+      check: (a) => { if (!Array.isArray(a.looks) || !a.looks.length) throw new Error('The stylist returned no looks.'); }
+    }, fetchImpl, usage, wait);
+    answer.looks = answer.looks.slice(0, 4);
+    if (vocab) {
+      await say('cloth', 'Pulling cloth from our book for each piece.');
+      try { await chooseCloth(app, fetchImpl, usage, vocab, profile, answer); } catch (e) {
+        answer.cloth_note = ('cloth not chosen: ' + String((e && e.message) || e)).slice(0, 200); // the looks still stand, described in words
+      }
+    }
 
     await events.insertRow({
       run_ref: runRef, kind: 'reading', step: 'reading',
       detail: clip({ reading: answer.reading || '', gates: answer.gates || [], frame: answer.frame || '' })
     });
-    const looks = answer.looks.slice(0, 4);
+    const looks = answer.looks;
     for (const look of looks) {
       await events.insertRow({ run_ref: runRef, kind: 'look', step: String(look.track || 'look').slice(0, 60), detail: clip(look) });
     }
@@ -357,7 +439,12 @@ module.exports = async (jobData, context) => {
     const app = catalyst.initialize(context, { scope: 'admin' });
     const params = jobData.getAllJobParams() || {};
     const runRef = String(params.run_ref || '');
-    if (!/^[0-9a-f-]{36}$/.test(runRef)) throw new Error('No run_ref in the job.');
+    if (params.action !== 'clothsync' && !/^[0-9a-f-]{36}$/.test(runRef)) throw new Error('No run_ref in the job.');
+    if (params.action === 'clothsync') {
+      const done = await syncCloth(app, fetch);
+      console.log('cloth sync', JSON.stringify(done));
+      return context.closeWithSuccess();
+    }
     if (params.action === 'pick') await runPick(app, runRef, fetch);
     else await run(app, runRef, fetch);
     context.closeWithSuccess();
@@ -370,3 +457,4 @@ module.exports.run = run;
 module.exports.runPick = runPick;
 module.exports.extractJson = extractJson;
 module.exports.briefText = briefText;
+module.exports.chooseCloth = chooseCloth;

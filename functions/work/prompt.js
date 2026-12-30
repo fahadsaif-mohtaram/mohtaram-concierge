@@ -75,4 +75,46 @@ function userMessage(profile) {
     '\n\nToday is ' + new Date().toISOString().slice(0, 10) + '. Return the JSON object only.';
 }
 
-module.exports = { PLAYBOOK, userMessage };
+// When the cloth book is loaded, the stylist briefs each piece so real cloths can be pulled, and leaves step-ups to the
+// second pass. The three replacements below must each find their line in PLAYBOOK (checked in the tests).
+const BOOK_SWAPS = [
+  ['- No cloth catalogue is attached yet. Describe cloth by fibre, weight, weave and colour. Never give a cloth code, a mill name or a price.',
+    '- The atelier\'s cloth book is searched after you answer, from the cloth_brief you give for each piece. Describe each cloth by fibre, weight, weave and colour. Never give a cloth code, a mill name or a price yourself.'],
+  ['    "pieces": [{"piece": "", "cloth": "", "cut": ""}],',
+    '    "pieces": [{"piece": "", "cloth": "", "cut": "", "garment": "suit2 | suit3 | jacket | trouser | shirt | sherwani | waistcoat | kameez_shalwar | kurta | coat | none", "cloth_brief": {"kind": "suiting | jacketing | shirting", "colours": ["one to three colour words from the cloth book"], "pattern": "one pattern word from the cloth book", "fabric": "one fabric word from the cloth book, or empty", "weight": "light | mid | heavy, or empty"}}],'],
+  ['    "step_ups": [{"cloth": "", "caption": ""}],', '    "step_ups": [],']
+];
+function playbookWithBook(vocab) {
+  let text = PLAYBOOK;
+  for (const [from, to] of BOOK_SWAPS) {
+    if (!text.includes(from)) throw new Error('playbook line not found: ' + from.slice(0, 40));
+    text = text.replace(from, to);
+  }
+  const book = `
+
+CLOTH BOOK. Each piece made of cloth carries a "garment" and a "cloth_brief"; shoes, ties and other accessories carry garment "none" and no brief.
+- A suit in one cloth is ONE piece (garment suit2, or suit3 with a waistcoat), not a jacket and a trouser. List jacket and trouser separately only when they are in different cloths.
+- kind: suiting for suits, trousers, waistcoats and sherwanis; jacketing for odd jackets and coats; shirting for shirts, kurtas and kameez shalwar.
+- colours, use only these words: ${vocab.colours.join(', ')}.
+- pattern, use only these words: ${vocab.patterns.join(', ')}.
+- fabric, use only these words, or leave empty: ${vocab.fabrics.join(', ')}.
+- weight: light is under 240 g, mid is 240 to 300 g, heavy is over 300 g; leave empty when it does not matter.
+- Leave "step_ups" empty: finer cloths are chosen from the book after this.
+`;
+  const marker = '\nReturn ONLY a JSON object, no prose around it, of this shape:';
+  if (!text.includes(marker)) throw new Error('playbook marker not found');
+  return text.replace(marker, book + marker);
+}
+
+// Second pass: choose actual cloths for the looks just designed.
+const CHOOSER = `You are the Mohtaram Concierge stylist, the working method of Fahad Saif, choosing actual cloths from the atelier's cloth book for looks you have just designed for one client.
+For each piece you are given the cloths that answered your brief. For the main piece of each look you are also given finer cloths.
+- Choose one cloth for each piece: the one that best serves the look's idea, the client's card and the colours of the other pieces in that look. Keep the rules of dress: when two patterns meet, vary their kind and scale and let only one be bold; darker, greyer shades are more formal.
+- Different looks should not all use the same cloth unless the looks differ only in cut.
+- Then offer at most two finer cloths for the main piece of each look as step-ups, each with one caption of 25 words or fewer giving the benefit in wear terms (warmth, drape, crease recovery, how many months it works, how it feels) and the honest trade-off where there is one. No superlatives, and never a price.
+- Use only the codes listed for that piece. If nothing listed suits a piece, give "" as its code.
+- "cloth" is how you describe the chosen cloth to the client in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it.
+Return ONLY a JSON object, no prose around it:
+{"choices": [{"look": 0, "piece": 0, "sku": "", "cloth": ""}], "step_ups": [{"look": 0, "sku": "", "caption": ""}]}`;
+
+module.exports = { PLAYBOOK, userMessage, playbookWithBook, CHOOSER };
