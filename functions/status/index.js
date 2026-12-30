@@ -6,6 +6,17 @@ const { cors, sendJson } = require('./http');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+// Queue a background job on the "work" function (see start/index.js for why the fallback exists).
+async function submitJob(app, meta) {
+  if (typeof app.jobScheduling === 'function') return app.jobScheduling().JOB.submitJob(meta);
+  const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+  const resp = await new AuthorizedHttpClient(app).send({
+    method: 'POST', path: '/job_scheduling/job', data: Object.assign({ source_type: 'API' }, meta),
+    type: 'json', catalyst: true, track: true, user: 'admin'
+  });
+  return resp.data.data;
+}
+
 function parse(text) {
   try { return JSON.parse(text); } catch (e) { return null; }
 }
@@ -21,7 +32,7 @@ module.exports = async (req, res) => {
     const app = catalyst.initialize(req, { scope: 'admin' });
     const zcql = app.zcql();
     const runs = await zcql.executeZCQLQuery(
-      "SELECT ROWID, status, error FROM runs WHERE run_ref = '" + runRef + "'");
+      "SELECT ROWID, status, error, picked FROM runs WHERE run_ref = '" + runRef + "'");
     const run = runs && runs[0] && runs[0].runs;
     if (!run) return sendJson(res, 404, { error: 'No such run.' });
 
@@ -39,6 +50,30 @@ module.exports = async (req, res) => {
       else if (ev.kind === 'questions') { const v = parse(ev.detail); if (v) out.questions_for_fahad = v; }
     }
     if (run.status === 'failed') out.error = 'The stylist could not finish this run.';
+
+    // ?pick=<n>: the client chose look n. Save it once per change and tell the atelier in the background.
+    const pickText = url.searchParams.get('pick');
+    if (pickText !== null && run.status === 'done') {
+      const n = Number(pickText);
+      const look = Number.isInteger(n) ? out.looks[n] : null;
+      if (look) {
+        const picked = (n + '|' + String(look.track || '') + '|' + String(look.title || '')).slice(0, 240);
+        if (picked !== run.picked) {
+          await app.datastore().table('runs').updateRow({ ROWID: run.ROWID, picked });
+          await app.datastore().table('run_events').insertRow({
+            run_ref: runRef, kind: 'pick', step: String(look.track || 'look').slice(0, 60),
+            detail: JSON.stringify({ index: n, track: look.track || '', title: look.title || '' })
+          });
+          try {
+            await submitJob(app, {
+              job_name: 'pick_' + runRef.slice(0, 8) + '_' + n, jobpool_name: 'stylist',
+              target_type: 'Function', target_name: 'work', params: { run_ref: runRef, action: 'pick' }
+            });
+          } catch (ignore) { /* the choice is saved; only the note to the atelier is lost */ }
+        }
+        out.picked = n;
+      }
+    }
     return sendJson(res, 200, out);
   } catch (e) {
     return sendJson(res, 500, { error: 'Could not read the run.', detail: String((e && e.message) || e) });

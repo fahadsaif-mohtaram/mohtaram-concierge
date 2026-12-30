@@ -23,8 +23,11 @@ async function executeZCQLQuery(q) {
   const ref = /run_ref = '([^']+)'/.exec(q);
   if (ref) rows = rows.filter((r) => r.run_ref === ref[1]);
   if (/status = 'queued' OR status = 'working'/.test(q)) rows = rows.filter((r) => r.status === 'queued' || r.status === 'working');
+  const wa = /whatsapp = '([^']+)'/.exec(q);
+  if (wa) rows = rows.filter((r) => r.whatsapp === wa[1]);
   return rows.map((r) => ({ [from]: r }));
 }
+const crmCalls = [];
 const app = {
   datastore: () => ({ table }),
   zcql: () => ({ executeZCQLQuery }),
@@ -36,9 +39,9 @@ Module._load = function (request, ...rest) {
   return realLoad.call(this, request, ...rest);
 };
 
-const start = require('../functions/start/index.js');
-const status = require('../functions/status/index.js');
-const work = require('../functions/work/index.js');
+const start = require(process.env.BUNDLES ? '../dist/start.js' : '../functions/start/index.js');
+const status = require(process.env.BUNDLES ? '../dist/status.js' : '../functions/status/index.js');
+const work = require(process.env.BUNDLES ? '../dist/work.js' : '../functions/work/index.js');
 
 function call(handler, { method, url = '/', body, origin }) {
   return new Promise((resolve) => {
@@ -78,7 +81,7 @@ test('start answers a preflight and only allows our origin', async () => {
 
 test('a run goes from queued to done and status returns the looks', async () => {
   process.env.ANTHROPIC_API_KEY = 'test-key';
-  const s = await call(start, { method: 'POST', body: { profile: { name: 'Test', occasion: 'outdoor look' } } });
+  const s = await call(start, { method: 'POST', body: { profile: { name: 'Test', occasion: 'outdoor look', whatsapp: 'must not be kept' }, contact: { whatsapp: '0300 1234567', city: 'Lahore' } } });
   assert.strictEqual(s.code, 202);
   const ref = s.json.run_ref;
   assert.strictEqual(jobs.at(-1).target_name, 'work');
@@ -89,8 +92,17 @@ test('a run goes from queued to done and status returns the looks', async () => 
   assert.strictEqual(before.json.status, 'queued');
   assert.strictEqual(before.json.progress.length, 1);
 
+  const saved = db.runs.find((x) => x.run_ref === ref);
+  assert.strictEqual(saved.whatsapp, '+923001234567');
+  assert.strictEqual(saved.city, 'Lahore');
+  assert.ok(!saved.profile.includes('must not be kept') && !saved.profile.includes('3001234567'), 'the number is not in the card sent to the stylist');
+  assert.ok(JSON.parse(saved.profile).city === 'Lahore');
+
   await work.run(app, ref, okFetch);
+  assert.ok(/crm not connected/.test(saved.follow_up) && /mail not sent/.test(saved.follow_up), saved.follow_up);
+  assert.ok(/^in \d+, out \d+, tries 1$/.test(saved.tokens), saved.tokens);
   const after = await call(status, { method: 'GET', url: '/?run=' + ref });
+  assert.ok(!JSON.stringify(after.json).includes('3001234567'), 'status never returns the number');
   assert.strictEqual(after.json.status, 'done');
   assert.strictEqual(after.json.looks.length, 2);
   assert.strictEqual(after.json.looks[1].track, 'eye');
@@ -105,7 +117,7 @@ test('a run goes from queued to done and status returns the looks', async () => 
 
 test('a missing key marks the run failed and tells the client nothing technical', async () => {
   delete process.env.ANTHROPIC_API_KEY;
-  const s = await call(start, { method: 'POST', body: { profile: { name: 'NoKey' } } });
+  const s = await call(start, { method: 'POST', body: { profile: { name: 'NoKey' }, contact: { whatsapp: '+923001112223' } } });
   await work.run(app, s.json.run_ref, okFetch);
   const r = await call(status, { method: 'GET', url: '/?run=' + s.json.run_ref });
   assert.strictEqual(r.json.status, 'failed');
@@ -116,4 +128,83 @@ test('a missing key marks the run failed and tells the client nothing technical'
 test('status refuses a malformed run reference', async () => {
   const r = await call(status, { method: 'GET', url: "/?run=x' OR '1'='1" });
   assert.strictEqual(r.code, 400);
+});
+
+test('start asks for a WhatsApp number and limits one number to three runs a day', async () => {
+  const none = await call(start, { method: 'POST', body: { profile: { name: 'NoPhone' } } });
+  assert.strictEqual(none.code, 400);
+  assert.strictEqual(none.json.field, 'whatsapp');
+  const bad = await call(start, { method: 'POST', body: { profile: { name: 'Bad' }, contact: { whatsapp: '12345' } } });
+  assert.strictEqual(bad.code, 400);
+  for (let i = 0; i < 3; i += 1) {
+    const ok = await call(start, { method: 'POST', body: { profile: { name: 'Thrice' }, contact: { whatsapp: '+44 7911 123456' } } });
+    assert.strictEqual(ok.code, 202);
+    db.runs.find((x) => x.run_ref === ok.json.run_ref).status = 'done'; // so the "busy" limit is not what stops the fourth
+  }
+  const fourth = await call(start, { method: 'POST', body: { profile: { name: 'Thrice' }, contact: { whatsapp: '00447911123456' } } });
+  assert.strictEqual(fourth.code, 429);
+  assert.strictEqual(fourth.json.limit, 'number');
+});
+
+test('a refused or unreadable answer is asked for once more', async () => {
+  process.env.ANTHROPIC_API_KEY = 'test-key';
+  let n = 0;
+  const flaky = async () => { n += 1; return n === 1
+    ? { ok: true, status: 200, json: async () => ({ stop_reason: 'refusal', content: [], usage: { input_tokens: 10, output_tokens: 0 } }) }
+    : { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: JSON.stringify(answer) }], usage: { input_tokens: 10, output_tokens: 20 } }) }; };
+  const s = await call(start, { method: 'POST', body: { profile: { name: 'Retry' }, contact: { whatsapp: '+923004445556' } } });
+  await work.run(app, s.json.run_ref, flaky, 0);
+  const saved = db.runs.find((x) => x.run_ref === s.json.run_ref);
+  assert.strictEqual(saved.status, 'done');
+  assert.strictEqual(saved.tokens, 'in 20, out 20, tries 2');
+});
+
+test('with CRM connected: a lead is made, the brief is mailed, and a choice is noted', async () => {
+  process.env.ANTHROPIC_API_KEY = 'test-key';
+  app.connections = () => ({ getConnectionCredentials: async (name) => { assert.strictEqual(name, 'stylistcrm'); return { headers: { Authorization: 'Zoho-oauthtoken TEST' }, parameters: {} }; } });
+  const fetchAll = async (url, opt) => {
+    if (url.startsWith('https://api.anthropic.com')) return okFetch();
+    const body = opt.body ? JSON.parse(opt.body) : null;
+    crmCalls.push({ method: opt.method, url, body, auth: opt.headers.Authorization });
+    const reply = (status, data) => ({ ok: status < 400, status, text: async () => (data ? JSON.stringify(data) : '') });
+    if (opt.method === 'GET' && url.includes('/Leads/search')) return reply(204, null);
+    if (opt.method === 'POST' && url.endsWith('/Leads')) return reply(201, { data: [{ status: 'success', details: { id: '777' } }] });
+    if (opt.method === 'GET' && url.includes('/Leads/777')) return reply(200, { data: [{ id: '777', Design_Details: 'Concierge stylist, earlier.' }] });
+    return reply(200, { data: [{ status: 'success', details: {} }] });
+  };
+  const s = await call(start, { method: 'POST', body: { profile: { name: 'Ali Raza Khan', occasion: 'A wedding', piece: 'Sherwani' }, contact: { whatsapp: '0321 5556667', city: 'Islamabad' } } });
+  const ref = s.json.run_ref;
+  await work.run(app, ref, fetchAll);
+  const saved = db.runs.find((x) => x.run_ref === ref);
+  assert.strictEqual(saved.lead_id, '777');
+  assert.strictEqual(saved.follow_up, 'lead created 777; mail sent (crm)');
+  assert.ok(crmCalls[0].url.includes('/Leads/search?phone=%2B923215556667'));
+  assert.ok(crmCalls.every((c) => c.auth === 'Zoho-oauthtoken TEST'));
+  const lead = crmCalls[1].body.data[0];
+  assert.strictEqual(lead.First_Name, 'Ali');
+  assert.strictEqual(lead.Last_Name, 'Raza Khan');
+  assert.strictEqual(lead.Mobile, '+923215556667');
+  assert.strictEqual(lead.City, 'Islamabad');
+  assert.ok(lead.Description.includes('Olive field jacket') && lead.Description.includes('+923215556667'));
+  assert.deepStrictEqual(crmCalls[1].body.trigger, []);
+  const mail = crmCalls[2];
+  assert.ok(mail.url.endsWith('/Leads/777/actions/send_mail'));
+  assert.ok(mail.body.data[0].content.includes('wa.me/923215556667') && mail.body.data[0].subject.includes('Ali Raza Khan'));
+
+  // the client picks the second look
+  const pick = await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=1' });
+  assert.strictEqual(pick.json.picked, 1);
+  assert.strictEqual(saved.picked, '1|eye|Olive field jacket');
+  assert.strictEqual(jobs.at(-1).params.action, 'pick');
+  const jobsBefore = jobs.length;
+  await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=1' }); // the same choice again makes no second job
+  assert.strictEqual(jobs.length, jobsBefore);
+  const bad = await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=9' });
+  assert.strictEqual(bad.json.picked, undefined);
+  crmCalls.length = 0;
+  await work.runPick(app, ref, fetchAll);
+  assert.ok(crmCalls[1].body.data[0].Design_Details.includes('Chose: Olive field jacket (our eye)'));
+  assert.ok(crmCalls[2].body.data[0].subject.includes('chose "Olive field jacket"'));
+  assert.ok(/pick: choice on lead; mail sent \(crm\)/.test(saved.follow_up), saved.follow_up);
+  delete app.connections;
 });

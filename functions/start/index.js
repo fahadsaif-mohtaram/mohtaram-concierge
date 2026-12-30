@@ -7,6 +7,38 @@ const { cors, sendJson, getBody } = require('./http');
 
 const MAX_PROFILE_CHARS = 9000; // a Data Store text column holds 10,000 characters
 const MAX_ACTIVE_RUNS = 5;      // stops a flood of requests from spending the Claude key
+const MAX_RUNS_PER_DAY = Number(process.env.MAX_RUNS_PER_DAY) || 80;   // all clients together, in any 24 hours
+const MAX_RUNS_PER_NUMBER = Number(process.env.MAX_RUNS_PER_NUMBER) || 3; // one WhatsApp number, in any 24 hours
+
+// A WhatsApp number as the client typed it, tidied to +<country><number>. Returns '' when it cannot be a phone number.
+// A number typed the Pakistani way (03xx xxxxxxx or 3xx xxxxxxx) is read as +92.
+function cleanPhone(value) {
+  let t = String(value == null ? '' : value).trim();
+  const plus = t.startsWith('+') || t.startsWith('00');
+  let d = t.replace(/\D/g, '');
+  if (t.startsWith('00')) d = d.slice(2);
+  if (!plus && d.length === 11 && d.startsWith('03')) d = '92' + d.slice(1);
+  else if (!plus && d.length === 10 && d.startsWith('3')) d = '92' + d;
+  if (d.length < 9 || d.length > 15 || /^(\d)\1+$/.test(d)) return '';
+  return '+' + d;
+}
+function cleanCity(value) {
+  return String(value == null ? '' : value).replace(/[^\p{L} .,'-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+}
+
+// Rows of runs made in the last 24 hours, optionally for one number. Data Store times are in the project's time zone.
+async function recentRuns(app, phone) {
+  try {
+    const since = new Date(Date.now() - 24 * 3600 * 1000)
+      .toLocaleString('sv-SE', { timeZone: process.env.PROJECT_TZ || 'Asia/Karachi' });
+    const rows = await app.zcql().executeZCQLQuery(
+      "SELECT ROWID FROM runs WHERE CREATEDTIME >= '" + since + "'" +
+      (phone ? " AND whatsapp = '" + phone + "'" : '') + ' LIMIT 0, 200');
+    return Array.isArray(rows) ? rows.length : 0;
+  } catch (e) {
+    return 0; // if the count cannot be read, do not block a real client
+  }
+}
 
 async function activeRuns(app) {
   try {
@@ -30,7 +62,7 @@ async function submitJob(app, meta) {
   return resp.data.data;
 }
 
-module.exports = async (req, res) => {
+const handler = async (req, res) => {
   if (cors(req, res)) return;
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'Use POST.' });
   let runRef = null;
@@ -41,6 +73,12 @@ module.exports = async (req, res) => {
     if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
       return sendJson(res, 400, { error: 'Send JSON of the form {"profile": {...}}.' });
     }
+    const contact = (body && body.contact && typeof body.contact === 'object') ? body.contact : {};
+    const phone = cleanPhone(contact.whatsapp);
+    if (!phone) return sendJson(res, 400, { error: 'Please give a WhatsApp number we can reach you on.', field: 'whatsapp' });
+    const city = cleanCity(contact.city);
+    delete profile.whatsapp; delete profile.phone; delete profile.contact; // the number never goes to the stylist
+    if (city) profile.city = city;
     const text = JSON.stringify(profile);
     if (text.length > MAX_PROFILE_CHARS) {
       return sendJson(res, 413, { error: 'The profile is too long.' });
@@ -49,11 +87,19 @@ module.exports = async (req, res) => {
     if ((await activeRuns(app)) >= MAX_ACTIVE_RUNS) {
       return sendJson(res, 429, { error: 'The stylist is busy. Try again in a minute.' });
     }
+    if ((await recentRuns(app, phone)) >= MAX_RUNS_PER_NUMBER) {
+      return sendJson(res, 429, { error: 'You have had ' + MAX_RUNS_PER_NUMBER + ' consultations today. Book an appointment and we will take it from there.', limit: 'number' });
+    }
+    if ((await recentRuns(app, '')) >= MAX_RUNS_PER_DAY) {
+      return sendJson(res, 429, { error: 'The stylist has reached today\'s limit. Please try tomorrow, or book an appointment.', limit: 'day' });
+    }
     runRef = crypto.randomUUID();
     await app.datastore().table('runs').insertRow({
       run_ref: runRef,
       status: 'queued',
       client_name: String(profile.name || '').slice(0, 100),
+      whatsapp: phone,
+      city,
       profile: text
     });
     await app.datastore().table('run_events').insertRow({
@@ -85,3 +131,6 @@ module.exports = async (req, res) => {
     return sendJson(res, 500, { error: 'Could not start the run.', detail });
   }
 };
+module.exports = handler;
+module.exports.cleanPhone = cleanPhone;
+module.exports.cleanCity = cleanCity;

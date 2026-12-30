@@ -1,17 +1,25 @@
 'use strict';
-// work: the background job (up to 15 minutes). Milestone 1 does the reasoning only:
-// style card in, looks and trace out. No cloth lookup, no prices, no renders yet.
+// work: the background job (up to 15 minutes).
+// 1. A new run: style card in, looks and designer's notes out. Then the atelier is told: a lead in Zoho CRM and an email.
+// 2. action "pick": the client chose a look; the lead and the atelier are told.
+// No cloth lookup, no prices, no renders yet.
 const catalyst = require('zcatalyst-sdk-node');
 const { PLAYBOOK, userMessage } = require('./prompt');
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 const TEXT_LIMIT = 9500; // Data Store text columns hold 10,000 characters
+const CRM_API = (process.env.CRM_API || 'https://www.zohoapis.com/crm/v8').replace(/\/+$/, '');
+const CRM_CONNECTION = process.env.CRM_CONNECTION || 'stylistcrm'; // link name of the connection in Catalyst > Connections
+const NOTIFY_TO = process.env.NOTIFY_TO || 'fahad@mohtaram.com';
+const NOTIFY_FROM = process.env.NOTIFY_FROM || 'fahad@mohtaram.com';
 
-function clip(value) {
+function clip(value, limit) {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
-  return text.length > TEXT_LIMIT ? text.slice(0, TEXT_LIMIT) : text;
+  const max = limit || TEXT_LIMIT;
+  return text.length > max ? text.slice(0, max) : text;
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Pull the JSON object out of the model's answer, even if it wrapped it in prose or a code fence.
 function extractJson(text) {
@@ -21,71 +29,304 @@ function extractJson(text) {
   return JSON.parse(text.slice(start, end + 1));
 }
 
-async function askClaude(profile, fetchImpl) {
+// One request to Claude. Throws an error with .again = true when a second try is worth making.
+async function callClaude(profile, fetchImpl, usage) {
   const raw = process.env.ANTHROPIC_API_KEY || '';
   const key = raw.trim().replace(/^["']+|["']+$/g, ''); // forgive pasted spaces and quotes
   if (!key) throw new Error('ANTHROPIC_API_KEY is not set on the work function.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 240000);
   try {
-    const response = await fetchImpl(API_URL, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 6000,
-        system: PLAYBOOK,
-        messages: [{ role: 'user', content: userMessage(profile) }]
-      })
-    });
+    let response;
+    try {
+      response = await fetchImpl(API_URL, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: MODEL,
+          max_tokens: 6000,
+          system: PLAYBOOK,
+          messages: [{ role: 'user', content: userMessage(profile) }]
+        })
+      });
+    } catch (e) {
+      const err = new Error('Claude API could not be reached: ' + String((e && e.message) || e));
+      err.again = true;
+      throw err;
+    }
     const data = await response.json();
     if (!response.ok) {
       // On a rejected key, record its shape (never the key itself) so the cause can be seen.
       const shape = response.status === 401
         ? ' (key check: starts with sk-ant- ' + /^sk-ant-/.test(key) + ', length ' + key.length + ', spaces or quotes as pasted ' + (raw !== key) + ')'
         : '';
-      throw new Error('Claude API ' + response.status + ': ' + ((data && data.error && data.error.message) || 'request failed') + shape);
+      const err = new Error('Claude API ' + response.status + ': ' + ((data && data.error && data.error.message) || 'request failed') + shape);
+      err.again = response.status === 429 || response.status >= 500;
+      throw err;
+    }
+    if (data.usage) {
+      usage.input += Number(data.usage.input_tokens) || 0;
+      usage.output += Number(data.usage.output_tokens) || 0;
     }
     const text = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
     try {
-      return extractJson(text);
+      const answer = extractJson(text);
+      if (!Array.isArray(answer.looks) || !answer.looks.length) throw new Error('The stylist returned no looks.');
+      return answer;
     } catch (e) {
       // Say what came back instead, so a bad answer can be diagnosed from the runs table.
-      throw new Error(e.message + ' (stop_reason ' + data.stop_reason + ', blocks ' +
+      const err = new Error(e.message + ' (stop_reason ' + data.stop_reason + ', blocks ' +
         (data.content || []).map((c) => c.type).join('+') + ', model ' + data.model +
         ', stop_details ' + JSON.stringify(data.stop_details || null) +
         ', output tokens ' + (data.usage && data.usage.output_tokens) + ', text starts: ' + text.slice(0, 200) + ' ... ends: ' + text.slice(-400) + ')');
+      err.again = true;
+      throw err;
     }
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function run(app, runRef, fetchImpl) {
+// Ask once; if the answer was refused, cut short or unreadable, or the API was busy, ask one more time.
+async function askClaude(profile, fetchImpl, usage, wait) {
+  let first = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    usage.tries = attempt;
+    try {
+      return await callClaude(profile, fetchImpl, usage);
+    } catch (e) {
+      if (!e.again || attempt === 2) {
+        if (first) e.message += ' | first try: ' + first.slice(0, 600);
+        throw e;
+      }
+      first = e.message;
+      await sleep(wait === undefined ? 4000 : wait);
+    }
+  }
+  throw new Error('unreachable');
+}
+
+// ---------- telling the atelier ----------
+
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const TRACK = { brief: 'from the client\'s answers', eye: 'our eye', fork: 'a fork' };
+const today = () => new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: process.env.PROJECT_TZ || 'Asia/Karachi' });
+
+// The facts of a run as label and value pairs, used for the CRM text and for the email.
+function cardLines(row, profile) {
+  const p = profile || {};
+  const dials = p.taste_dials_1_to_5 && typeof p.taste_dials_1_to_5 === 'object'
+    ? Object.keys(p.taste_dials_1_to_5).map((k) => k + ' ' + p.taste_dials_1_to_5[k]).join(', ') : '';
+  const list = (v) => (Array.isArray(v) ? v.join(', ') : String(v || ''));
+  return [
+    ['Client', [row.client_name || p.name || 'No name given', row.whatsapp, row.city].filter(Boolean).join(' · ')],
+    ['Occasion', [p.occasion, p.occasion_detail].filter(Boolean).join(': ')],
+    ['Piece', (p.piece || '') + (p.unsure_of_piece ? ' (was unsure)' : '')],
+    ['Style world', (p.style_world_chosen || '') + (p.style_world_never ? '; never: ' + p.style_world_never : '')],
+    ['Quiet to loud', p.quiet_to_loud],
+    ['Their week', p.weekday], ['Wants', p.wants], ['Will not wear', list(p.will_not_wear)], ['Needed', p.needed],
+    ['Build', [p.age_band, p.height, p.build].filter(Boolean).join(', ')],
+    ['Dials (1 to 5)', dials + (list(p.dials_he_set_himself) ? '; set by the client: ' + list(p.dials_he_set_himself) : '')]
+  ].filter((x) => x[1]);
+}
+
+function briefText(row, profile, answer, runRef) {
+  const out = ['Concierge stylist consultation, ' + today() + ' (run ' + runRef.slice(0, 8) + ')'];
+  for (const [k, v] of cardLines(row, profile)) out.push(k + ': ' + v);
+  if (answer.reading) out.push('', "Stylist's reading: " + answer.reading);
+  out.push('', 'Looks shown:');
+  (answer.looks || []).slice(0, 4).forEach((l, i) => {
+    out.push((i + 1) + '. ' + (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + l.differs_by : '') + ')' + (l.why ? ': ' + l.why : ''));
+    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.cut].filter(Boolean).join('; ')));
+    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [x.cloth, x.caption].filter(Boolean).join(': ')));
+  });
+  const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
+  if (q.length) { out.push('', 'Where the stylist was least sure:'); q.forEach((x) => out.push('- ' + x)); }
+  return out.join('\n');
+}
+
+function briefHtml(row, profile, answer, runRef, leadId) {
+  const wa = String(row.whatsapp || '').replace(/\D/g, '');
+  const rows = cardLines(row, profile).map(([k, v]) => '<tr><td style="padding:2px 14px 2px 0;color:#777;vertical-align:top;white-space:nowrap">' + esc(k) + '</td><td style="padding:2px 0">' + esc(v) + '</td></tr>').join('');
+  const looks = (answer.looks || []).slice(0, 4).map((l, i) =>
+    '<p style="margin:14px 0 4px"><b>' + (i + 1) + '. ' + esc(l.title) + '</b> <span style="color:#777">(' + esc(TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + esc(l.differs_by) : '') + ')</span><br>' + esc(l.why) + '</p><ul style="margin:0 0 0 18px;padding:0">' +
+    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
+    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([x.cloth, x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>').join('');
+  const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
+  return '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px">' +
+    '<p>A client has just finished a Concierge stylist consultation on the website. The looks below were shown to the client straight away.</p>' +
+    '<table style="border-collapse:collapse;font-size:14px">' + rows + '</table>' +
+    (wa ? '<p><a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' + (leadId ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(leadId) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' : '') +
+    (answer.reading ? '<p><b>The stylist\'s reading.</b> ' + esc(answer.reading) + '</p>' : '') +
+    '<p style="margin-bottom:0"><b>Looks shown</b></p>' + looks +
+    (q.length ? '<p style="margin:16px 0 4px"><b>Where the stylist was least sure</b> (your correction improves the next run)</p><ul style="margin:0 0 0 18px;padding:0">' + q.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') +
+    '<p style="color:#777;font-size:12px;margin-top:18px">Run ' + esc(runRef) + '. Cloth is described by type and weight; no price was shown. You will get a second note if the client chooses a look.</p></div>';
+}
+
+// Sign-in headers for Zoho CRM from the Catalyst connection. The console's bundled SDK has no helper for this.
+async function crmHeaders(app) {
+  let cred;
+  if (typeof app.connections === 'function') {
+    cred = await app.connections().getConnectionCredentials(CRM_CONNECTION);
+  } else {
+    const { AuthorizedHttpClient } = require('zcatalyst-sdk-node/lib/utils/api-request');
+    const resp = await new AuthorizedHttpClient(app).send({
+      method: 'GET', path: '/connection-details', qs: { 'connection-link-name': CRM_CONNECTION },
+      type: 'json', expecting: 'json', catalyst: true, track: true, user: 'admin'
+    });
+    cred = resp.data.data;
+  }
+  const headers = cred && cred.headers;
+  if (!headers || !Object.keys(headers).length) throw new Error('the connection gave no sign-in headers');
+  return Object.assign({ 'Content-Type': 'application/json' }, headers);
+}
+
+async function crm(fetchImpl, headers, method, path, body) {
+  const response = await fetchImpl(CRM_API + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const text = response.status === 204 ? '' : await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+  if (!response.ok) throw new Error('CRM ' + method + ' ' + path.split('?')[0] + ' ' + response.status + ': ' + text.slice(0, 160));
+  const first = data && Array.isArray(data.data) ? data.data[0] : null;
+  if (first && first.status === 'error') throw new Error('CRM ' + method + ' ' + path.split('?')[0] + ': ' + (first.code || '') + ' ' + JSON.stringify(first.details || {}).slice(0, 120));
+  return data;
+}
+
+// Create the lead, or add to the lead that already has this WhatsApp number. Returns its id.
+async function saveLead(fetchImpl, headers, row, profile, answer, runRef) {
+  const p = profile || {};
+  const summary = 'Concierge stylist, ' + today() + '. Piece: ' + (p.piece || 'not given') + '. Occasion: ' + (p.occasion || 'not given') +
+    '. Looks shown: ' + (answer.looks || []).slice(0, 4).map((l) => (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + ')').join('; ') + '.';
+  const brief = briefText(row, profile, answer, runRef);
+  const found = await crm(fetchImpl, headers, 'GET', '/Leads/search?phone=' + encodeURIComponent(row.whatsapp) + '&fields=id,Design_Details,Description&per_page=1');
+  const old = found && Array.isArray(found.data) ? found.data[0] : null;
+  if (old && old.id) {
+    await crm(fetchImpl, headers, 'PUT', '/Leads/' + old.id, { data: [{
+      Design_Details: ((old.Design_Details ? old.Design_Details + '\n\n' : '') + summary).slice(-2000),
+      Description: ((old.Description ? old.Description + '\n\n----------\n' : '') + brief).slice(-31000)
+    }], trigger: [] });
+    return { id: String(old.id), was: 'updated' };
+  }
+  const name = String(row.client_name || p.name || '').trim();
+  const parts = name.split(/\s+/).filter(Boolean);
+  const lead = {
+    Last_Name: parts.length > 1 ? parts.slice(1).join(' ').slice(0, 80) : (name.slice(0, 80) || 'Stylist client'),
+    Mobile: row.whatsapp, Lead_Source: 'Website', Lead_Status: 'Not Contacted',
+    Design_Details: summary.slice(0, 2000), Description: brief.slice(0, 31000)
+  };
+  if (parts.length > 1) lead.First_Name = parts[0].slice(0, 40);
+  if (row.city) lead.City = String(row.city).slice(0, 100);
+  const made = await crm(fetchImpl, headers, 'POST', '/Leads', { data: [lead], trigger: [] });
+  const id = made && made.data && made.data[0] && made.data[0].details && made.data[0].details.id;
+  if (!id) throw new Error('CRM gave no lead id');
+  return { id: String(id), was: 'created' };
+}
+
+// The email to the atelier: through Zoho CRM (it is then filed on the lead); if that fails, through Catalyst Mail.
+async function sendMail(app, fetchImpl, headers, leadId, subject, html) {
+  let why = '';
+  if (headers && leadId) {
+    try {
+      await crm(fetchImpl, headers, 'POST', '/Leads/' + leadId + '/actions/send_mail', { data: [{
+        from: { user_name: 'Mohtaram Concierge', email: NOTIFY_FROM },
+        to: [{ user_name: 'Mohtaram', email: NOTIFY_TO }],
+        subject: subject.slice(0, 200), content: html, mail_format: 'html'
+      }] });
+      return 'mail sent (crm)';
+    } catch (e) { why = String((e && e.message) || e).slice(0, 90); }
+  }
+  if (typeof app.email === 'function') {
+    try {
+      await app.email().sendMail({ from_email: NOTIFY_FROM, to_email: [NOTIFY_TO], subject: subject.slice(0, 200), content: html, html_mode: true });
+      return 'mail sent (catalyst)';
+    } catch (e) { why = (why ? why + ' / ' : '') + String((e && e.message) || e).slice(0, 90); }
+  }
+  return 'mail not sent: ' + (why || 'no route');
+}
+
+// After the looks are saved. Never throws: the client already has his looks.
+async function followUp(app, fetchImpl, row, profile, answer, runRef) {
+  const notes = [];
+  let headers = null;
+  let leadId = '';
+  if (!row.whatsapp) notes.push('no number, no lead');
+  else {
+    try { headers = await crmHeaders(app); } catch (e) { notes.push('crm not connected: ' + String((e && e.message) || e).slice(0, 70)); }
+    if (headers) {
+      try {
+        const lead = await saveLead(fetchImpl, headers, row, profile, answer, runRef);
+        leadId = lead.id;
+        notes.push('lead ' + lead.was + ' ' + lead.id);
+      } catch (e) { notes.push('lead failed: ' + String((e && e.message) || e).slice(0, 90)); }
+    }
+  }
+  const p = profile || {};
+  const subject = 'Concierge stylist: ' + (row.client_name || 'a client') + ', ' + (p.piece || 'a look') + (p.occasion ? ', ' + p.occasion : '');
+  notes.push(await sendMail(app, fetchImpl, headers, leadId, subject, briefHtml(row, profile, answer, runRef, leadId)));
+  return { leadId, note: notes.join('; ').slice(0, 245) };
+}
+
+// The client chose a look: note it on the lead and tell the atelier.
+async function runPick(app, runRef, fetchImpl) {
+  const found = await app.zcql().executeZCQLQuery(
+    "SELECT ROWID, client_name, whatsapp, city, picked, lead_id, follow_up FROM runs WHERE run_ref = '" + runRef + "'");
+  const row = found && found[0] && found[0].runs;
+  if (!row || !row.picked) return;
+  const bits = String(row.picked).split('|');
+  const title = bits.slice(2).join('|');
+  const track = TRACK[bits[1]] || bits[1] || '';
+  const notes = [];
+  let headers = null;
+  try { headers = await crmHeaders(app); } catch (e) { notes.push('crm not connected'); }
+  if (headers && row.lead_id) {
+    try {
+      const got = await crm(fetchImpl, headers, 'GET', '/Leads/' + row.lead_id + '?fields=Design_Details');
+      const old = (got && got.data && got.data[0] && got.data[0].Design_Details) || '';
+      await crm(fetchImpl, headers, 'PUT', '/Leads/' + row.lead_id, { data: [{
+        Design_Details: ((old ? old + '\n' : '') + 'Chose: ' + title + ' (' + track + '), ' + today() + '.').slice(-2000)
+      }], trigger: [] });
+      notes.push('choice on lead');
+    } catch (e) { notes.push('choice not on lead: ' + String((e && e.message) || e).slice(0, 60)); }
+  }
+  const wa = String(row.whatsapp || '').replace(/\D/g, '');
+  const html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p><b>' + esc(row.client_name || 'A client') +
+    '</b> chose a look in the Concierge stylist: <b>' + esc(title) + '</b> (' + esc(track) + ').</p><p>' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + '</p>' +
+    (wa ? '<p><a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' + (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' : '') +
+    '<p style="color:#777;font-size:12px">Run ' + esc(runRef) + '. The page then offers the client a fitting or a video consultation. The full brief is in the earlier email and on the lead.</p></div>';
+  notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' chose "' + title + '"', html));
+  await app.datastore().table('runs').updateRow({
+    ROWID: row.ROWID, follow_up: ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245)
+  });
+}
+
+async function run(app, runRef, fetchImpl, wait) {
   const events = app.datastore().table('run_events');
   const runsTable = app.datastore().table('runs');
   const say = (step, line) => events.insertRow({ run_ref: runRef, kind: 'progress', step, line });
 
   const found = await app.zcql().executeZCQLQuery(
-    "SELECT ROWID, status, profile FROM runs WHERE run_ref = '" + runRef + "'");
+    "SELECT ROWID, status, profile, client_name, whatsapp, city FROM runs WHERE run_ref = '" + runRef + "'");
   const row = found && found[0] && found[0].runs;
   if (!row) throw new Error('Run not found: ' + runRef);
   if (row.status !== 'queued') return; // already picked up or finished; do not run twice
 
   await runsTable.updateRow({ ROWID: row.ROWID, status: 'working' });
+  const usage = { input: 0, output: 0, tries: 0 };
+  const tokens = () => ('in ' + usage.input + ', out ' + usage.output + ', tries ' + usage.tries).slice(0, 78);
+  let profile = null;
+  let answer = null;
   try {
-    const profile = JSON.parse(row.profile);
+    profile = JSON.parse(row.profile);
     await say('gates', 'Checking the date, the season and anything you ruled out.');
     await say('reasoning', 'Weighing the occasion, your taste and what will flatter you.');
-    const answer = await askClaude(profile, fetchImpl);
+    answer = await askClaude(profile, fetchImpl, usage, wait);
 
     await events.insertRow({
       run_ref: runRef, kind: 'reading', step: 'reading',
       detail: clip({ reading: answer.reading || '', gates: answer.gates || [], frame: answer.frame || '' })
     });
-    const looks = Array.isArray(answer.looks) ? answer.looks.slice(0, 4) : [];
-    if (!looks.length) throw new Error('The stylist returned no looks.');
+    const looks = answer.looks.slice(0, 4);
     for (const look of looks) {
       await events.insertRow({ run_ref: runRef, kind: 'look', step: String(look.track || 'look').slice(0, 60), detail: clip(look) });
     }
@@ -97,9 +338,17 @@ async function run(app, runRef, fetchImpl) {
       await events.insertRow({ run_ref: runRef, kind: 'questions', step: 'questions', detail: clip(answer.questions_for_fahad) });
     }
     await say('done', 'Your looks are ready.');
-    await runsTable.updateRow({ ROWID: row.ROWID, status: 'done' });
+    await runsTable.updateRow({ ROWID: row.ROWID, status: 'done', tokens: tokens() });
   } catch (e) {
-    await runsTable.updateRow({ ROWID: row.ROWID, status: 'failed', error: clip(String((e && e.message) || e)) });
+    await runsTable.updateRow({ ROWID: row.ROWID, status: 'failed', tokens: tokens(), error: clip(String((e && e.message) || e)) });
+    return;
+  }
+  // The client has his looks. Now tell the atelier; a failure here is recorded, never shown to the client.
+  try {
+    const told = await followUp(app, fetchImpl, row, profile, answer, runRef);
+    await runsTable.updateRow({ ROWID: row.ROWID, lead_id: told.leadId, follow_up: told.note });
+  } catch (e) {
+    try { await runsTable.updateRow({ ROWID: row.ROWID, follow_up: ('follow-up failed: ' + String((e && e.message) || e)).slice(0, 245) }); } catch (ignore) { /* nothing more to do */ }
   }
 }
 
@@ -109,7 +358,8 @@ module.exports = async (jobData, context) => {
     const params = jobData.getAllJobParams() || {};
     const runRef = String(params.run_ref || '');
     if (!/^[0-9a-f-]{36}$/.test(runRef)) throw new Error('No run_ref in the job.');
-    await run(app, runRef, fetch);
+    if (params.action === 'pick') await runPick(app, runRef, fetch);
+    else await run(app, runRef, fetch);
     context.closeWithSuccess();
   } catch (e) {
     console.error(e);
@@ -117,4 +367,6 @@ module.exports = async (jobData, context) => {
   }
 };
 module.exports.run = run;
+module.exports.runPick = runPick;
 module.exports.extractJson = extractJson;
+module.exports.briefText = briefText;
