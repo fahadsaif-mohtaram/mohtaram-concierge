@@ -113,9 +113,10 @@ For each piece you are given the cloths that answered your brief. For the main p
 - Choose one cloth for each piece: the one that best serves the look's idea, the client's card and the colours of the other pieces in that look. Keep the rules of dress: when two patterns meet, vary their kind and scale and let only one be bold; darker, greyer shades are more formal.
 - Different looks should not all use the same cloth unless the looks differ only in cut.
 - Cloth comes in three ranges, shown in square brackets where known: house, then mill (branded mills), then premium (the premium mills). A step-up may come from the range of the cloth you chose for that piece or from the one range directly above it, never two ranges above: from a house cloth step up to a mill cloth, from a mill cloth to a finer mill cloth or a premium one. A step-up must cost more a metre than the cloth you chose. When you offer two, make the first the smaller step.
+- Where a shirt has finer shirtings listed under it, you may also offer one of them as that shirt's step-up, in the same step_ups list. These come from the great shirting mills: say in the caption that the mill's shirting is among the finest shirting cloth in the world, then what that means in wear. That one sentence of praise is the house's own and is allowed.
 - Then offer at most two finer cloths for the main piece of each look as step-ups, each with one caption of 25 words or fewer giving the benefit in wear terms (warmth, drape, crease recovery, how many months it works, how it feels) and the honest trade-off where there is one. No superlatives, and never a price.
 - Use only the codes listed for that piece. If nothing listed suits a piece, give "" as its code.
-- "cloth" is how you describe the chosen cloth to the client in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it.
+- "cloth" is how you describe the chosen cloth to the client in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it. For a kameez shalwar or a kurta, begin it with \"Fine imported\" (for example \"Fine imported cotton poplin, white\"): the price of these pieces rests on high-quality imported cloth and the client should see that.
 Return ONLY a JSON object, no prose around it:
 {"choices": [{"look": 0, "piece": 0, "sku": "", "cloth": ""}], "step_ups": [{"look": 0, "sku": "", "caption": ""}]}`;
 
@@ -321,8 +322,16 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   const weight = { light: 'weight > 0 AND weight < 240', mid: 'weight >= 240 AND weight <= 300', heavy: 'weight > 300' }[brief.weight] || '';
   const lead = Math.round(Number(leadLoose) || 0);
   const ranged = band === 'mill' || band === 'premium';
-  if (band !== 'lead' && (!lead || kind === 'shirting')) return [];
-  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  let price;
+  if (kind === 'shirting') {
+    // Shirting has no price band. With ranges, a shirt leads in house shirting and steps up to a branded mill's.
+    if (band === 'lead') price = 'loose > 0' + (vocab.tiers ? " AND tier = 'house'" : '');
+    else if (band === 'mill' && vocab.tiers) price = "loose > 0 AND tier = 'mill'";
+    else return [];
+  } else {
+    if (band !== 'lead' && !lead) return [];
+    price = !lead ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  }
   const cols = COLS + (vocab.tiers ? ', tier' : '');
   const tries = [[fabric, weight, pattern], [fabric, '', pattern], ['', '', pattern], ['', '', '']];
   const seen = new Map();
@@ -578,6 +587,9 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       if (!hasCloth(pieces[pi])) continue;
       const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
       let finer = [];
+      if (pi !== main && pieces[pi].garment === 'shirt' && pieces[pi].cloth_brief.kind === 'shirting') {
+        finer = await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 5, leadLoose); // a finer shirting, offered as the shirt's own step-up
+      }
       if (pi === main) {
         finer = vocab.tiers
           ? (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose))
@@ -619,18 +631,26 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     const main = l.pieces && l.pieces[l.main_piece];
     const pool = pools.find((x) => x.look === li && x.piece === l.main_piece);
     const ups = [];
+    const shirtUps = []; // at most one: a finer shirting for a shirt that is not the look's main piece
     for (const u of (Array.isArray(pick.step_ups) ? pick.step_ups : [])) {
-      const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
-      const from = picked.get(li + ':' + l.main_piece);
+      if (Number(u.look) !== li) continue;
+      const sku = String(u.sku || '');
+      const home = pools.find((x) => x.look === li && x.finer.some((c) => c.sku === sku));
+      if (!home) continue;
+      const c = home.finer.find((x) => x.sku === sku);
+      const piece = l.pieces[home.piece];
+      const from = picked.get(li + ':' + home.piece);
+      const isMain = pool && home.piece === pool.piece;
+      const list = isMain ? ups : shirtUps;
       // a step-up stays within one range of the chosen cloth, and must cost more than it
-      if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku) && stepAllowed(from, c) && !(from && c.loose <= from.loose)) {
-        const card = clothCard(c, main.garment, cfg);
-        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price, loose: c.loose }, card.edge ? { edge: true } : {}, card.tier ? { tier: card.tier } : {}));
+      if (piece && from && list.length < (isMain ? 2 : 1) && from.sku !== c.sku && stepAllowed(from, c) && c.loose > from.loose) {
+        const card = clothCard(c, piece.garment, cfg);
+        list.push(Object.assign({ cloth: (isMain ? '' : String(piece.piece || 'Shirt').slice(0, 30) + ': ') + card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price, loose: c.loose }, card.edge ? { edge: true } : {}, card.tier ? { tier: card.tier } : {}));
       }
     }
     ups.sort((a, b) => a.loose - b.loose);
-    ups.forEach((u) => { delete u.loose; });
-    l.step_ups = ups;
+    l.step_ups = ups.concat(shirtUps);
+    l.step_ups.forEach((u) => { delete u.loose; });
     const priced = (l.pieces || []).filter((p) => p.fabric && p.fabric.price > 0);
     l.total = priced.reduce((t, p) => t + p.fabric.price, 0);
     l.unpriced = (l.pieces || []).filter((p) => p.fabric && !(p.fabric.price > 0)).length;

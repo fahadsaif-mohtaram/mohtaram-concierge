@@ -201,8 +201,16 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   const weight = { light: 'weight > 0 AND weight < 240', mid: 'weight >= 240 AND weight <= 300', heavy: 'weight > 300' }[brief.weight] || '';
   const lead = Math.round(Number(leadLoose) || 0);
   const ranged = band === 'mill' || band === 'premium';
-  if (band !== 'lead' && (!lead || kind === 'shirting')) return [];
-  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  let price;
+  if (kind === 'shirting') {
+    // Shirting has no price band. With ranges, a shirt leads in house shirting and steps up to a branded mill's.
+    if (band === 'lead') price = 'loose > 0' + (vocab.tiers ? " AND tier = 'house'" : '');
+    else if (band === 'mill' && vocab.tiers) price = "loose > 0 AND tier = 'mill'";
+    else return [];
+  } else {
+    if (band !== 'lead' && !lead) return [];
+    price = !lead ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  }
   const cols = COLS + (vocab.tiers ? ', tier' : '');
   const tries = [[fabric, weight, pattern], [fabric, '', pattern], ['', '', pattern], ['', '', '']];
   const seen = new Map();

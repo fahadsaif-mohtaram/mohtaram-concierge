@@ -327,7 +327,7 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   process.env.ANTHROPIC_API_KEY = 'test-key';
   const mk = (sku, kind, colour, pattern, loose, extra) => db.cloths.push(Object.assign({ ROWID: 'c' + sku, sku, title: 'Mill Book Wool Suiting in ' + colour + ' (' + sku + ')', kind, collection: 'Mill Book', fabric: 'Wool', pattern, colour, shade: colour, weight: 260, composition: '100% Wool', loose, tier: 'house', mill: 'Mill', image: 'https://cdn.shopify.com/' + sku + '.jpg', handle: 'cloth-' + sku, rnd: Number(sku) % 1000 }, extra || {}));
   mk('100001', 'suiting', 'Grey', 'Plain', 2000); mk('100002', 'suiting', 'Grey', 'Plain', 3000); mk('100003', 'suiting', 'Grey', 'Plain', 6000, { tier: 'mill' }); mk('100004', 'suiting', 'Navy', 'Check', 2000); mk('100005', 'suiting', 'Grey', 'Plain', 9000, { tier: 'premium' });
-  mk('500001', 'shirting', 'White', 'Plain', 2000, { fabric: 'Cotton' });
+  mk('500001', 'shirting', 'White', 'Plain', 2000, { fabric: 'Cotton' }); mk('500002', 'shirting', 'White', 'Plain', 5000, { fabric: 'Cotton', tier: 'mill', title: 'Great Mill Cotton Shirting in White (500002)' });
   db.kv.push({ ROWID: 'k1', k: 'cloth_vocab', v: JSON.stringify({ colours: ['Grey', 'Navy', 'White'], patterns: ['Plain', 'Check'], fabrics: ['Wool', 'Cotton'], count: 6, tiers: true }) });
   db.kv.push({ ROWID: 'k2', k: 'pricing', v: JSON.stringify(CFG) });
   db.kv.push({ ROWID: 'k3', k: 'cloth_live', v: '1' });
@@ -336,7 +336,7 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
     { piece: 'Shirt', cloth: 'white cotton', garment: 'shirt', cloth_brief: { kind: 'shirting', colours: ['White'], pattern: 'Plain', fabric: 'Cotton', weight: '' } },
     { piece: 'Oxford shoes', cloth: 'black calf', garment: 'none' }] }] };
   const second = { choices: [{ look: 0, piece: 0, sku: '100002', cloth: 'Mid-grey plain wool' }, { look: 0, piece: 1, sku: '500001', cloth: 'White cotton' }, { look: 0, piece: 2, sku: '999', cloth: 'x' }],
-    step_ups: [{ look: 0, sku: '100005', caption: 'Two ranges above a house cloth: not allowed.' }, { look: 0, sku: '100003', caption: 'Finer yarn; drapes more softly but creases sooner.' }, { look: 0, sku: '100001', caption: 'not a finer cloth' }] };
+    step_ups: [{ look: 0, sku: '100005', caption: 'Two ranges above a house cloth: not allowed.' }, { look: 0, sku: '100003', caption: 'Finer yarn; drapes more softly but creases sooner.' }, { look: 0, sku: '100001', caption: 'not a finer cloth' }, { look: 0, sku: '500002', caption: 'Among the finest shirting cloth in the world.' }] };
   const seen = [];
   const reply = (obj) => ({ ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: JSON.stringify(obj) }], usage: { input_tokens: 1, output_tokens: 1 } }) });
   const fetchTwo = async (url, opt) => { const body = JSON.parse(opt.body); seen.push(body); return reply(body.system.includes('choosing actual cloths') ? second : first); };
@@ -354,7 +354,8 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   assert.strictEqual(look.pieces[1].fabric.price, 1100);
   assert.strictEqual(look.pieces[2].fabric, undefined);
   assert.strictEqual(look.pieces[0].cloth_brief, undefined);
-  assert.deepStrictEqual(look.step_ups.map((u) => [u.sku, u.price, u.tier]), [['100003', 19000, 'mill']]); // one range up only: the premium cloth is dropped
+  assert.deepStrictEqual(look.step_ups.map((u) => [u.sku, u.price, u.tier, u.cloth]), [['100003', 19000, 'mill', 'Mill Book Wool Suiting in Grey'], ['500002', 2600, 'mill', 'Shirt: Great Mill Cotton Shirting in White']]); // one range up only: the premium cloth is dropped; the shirt gets its own step-up
+  assert.ok(!asked.split('PIECE 1')[1].split('Finer cloths')[0].includes('500002'), 'a mill shirting is not offered as the shirt itself');
   assert.strictEqual(look.pieces[0].fabric.tier, 'house');
   assert.strictEqual(look.total, 11100);
   assert.ok(st.json.progress.some((p) => p.step === 'cloth'));

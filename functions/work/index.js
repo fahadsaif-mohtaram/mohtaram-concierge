@@ -129,6 +129,9 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       if (!hasCloth(pieces[pi])) continue;
       const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
       let finer = [];
+      if (pi !== main && pieces[pi].garment === 'shirt' && pieces[pi].cloth_brief.kind === 'shirting') {
+        finer = await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 5, leadLoose); // a finer shirting, offered as the shirt's own step-up
+      }
       if (pi === main) {
         finer = vocab.tiers
           ? (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose))
@@ -170,18 +173,26 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     const main = l.pieces && l.pieces[l.main_piece];
     const pool = pools.find((x) => x.look === li && x.piece === l.main_piece);
     const ups = [];
+    const shirtUps = []; // at most one: a finer shirting for a shirt that is not the look's main piece
     for (const u of (Array.isArray(pick.step_ups) ? pick.step_ups : [])) {
-      const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
-      const from = picked.get(li + ':' + l.main_piece);
+      if (Number(u.look) !== li) continue;
+      const sku = String(u.sku || '');
+      const home = pools.find((x) => x.look === li && x.finer.some((c) => c.sku === sku));
+      if (!home) continue;
+      const c = home.finer.find((x) => x.sku === sku);
+      const piece = l.pieces[home.piece];
+      const from = picked.get(li + ':' + home.piece);
+      const isMain = pool && home.piece === pool.piece;
+      const list = isMain ? ups : shirtUps;
       // a step-up stays within one range of the chosen cloth, and must cost more than it
-      if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku) && stepAllowed(from, c) && !(from && c.loose <= from.loose)) {
-        const card = clothCard(c, main.garment, cfg);
-        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price, loose: c.loose }, card.edge ? { edge: true } : {}, card.tier ? { tier: card.tier } : {}));
+      if (piece && from && list.length < (isMain ? 2 : 1) && from.sku !== c.sku && stepAllowed(from, c) && c.loose > from.loose) {
+        const card = clothCard(c, piece.garment, cfg);
+        list.push(Object.assign({ cloth: (isMain ? '' : String(piece.piece || 'Shirt').slice(0, 30) + ': ') + card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price, loose: c.loose }, card.edge ? { edge: true } : {}, card.tier ? { tier: card.tier } : {}));
       }
     }
     ups.sort((a, b) => a.loose - b.loose);
-    ups.forEach((u) => { delete u.loose; });
-    l.step_ups = ups;
+    l.step_ups = ups.concat(shirtUps);
+    l.step_ups.forEach((u) => { delete u.loose; });
     const priced = (l.pieces || []).filter((p) => p.fabric && p.fabric.price > 0);
     l.total = priced.reduce((t, p) => t + p.fabric.price, 0);
     l.unpriced = (l.pieces || []).filter((p) => p.fabric && !(p.fabric.price > 0)).length;
