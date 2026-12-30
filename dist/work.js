@@ -113,7 +113,8 @@ For each piece you are given the cloths that answered your brief. For the main p
 - Choose one cloth for each piece: the one that best serves the look's idea, the client's card and the colours of the other pieces in that look. Keep the rules of dress: when two patterns meet, vary their kind and scale and let only one be bold; darker, greyer shades are more formal.
 - Different looks should not all use the same cloth unless the looks differ only in cut.
 - Cloth comes in three ranges, shown in square brackets where known: house, then mill (branded mills), then premium (the premium mills). A step-up may come from the range of the cloth you chose for that piece or from the one range directly above it, never two ranges above: from a house cloth step up to a mill cloth, from a mill cloth to a finer mill cloth or a premium one. A step-up must cost more a metre than the cloth you chose. When you offer two, make the first the smaller step.
-- Where a shirt has finer shirtings listed under it, you may also offer one of them as that shirt's step-up, in the same step_ups list. These come from the great shirting mills: say in the caption that the mill's shirting is among the finest shirting cloth in the world, then what that means in wear. That one sentence of praise is the house's own and is allowed.
+- Where a shirt has finer shirtings listed under it, you may also offer one of them as that shirt's step-up, in the same step_ups list, choosing the nearest step in price.
+- A finer shirting ([mill] cloth for a shirt, a kurta or a kameez shalwar) comes from one of the great shirting mills: say in its caption that the mill's shirting is among the finest shirting cloth in the world, then what that means in wear. That one sentence of praise is the house's own and is allowed.
 - Then offer at most two finer cloths for the main piece of each look as step-ups, each with one caption of 25 words or fewer giving the benefit in wear terms (warmth, drape, crease recovery, how many months it works, how it feels) and the honest trade-off where there is one. No superlatives, and never a price.
 - Use only the codes listed for that piece. If nothing listed suits a piece, give "" as its code.
 - "cloth" is how you describe the chosen cloth to the client in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it. For a kameez shalwar or a kurta, begin it with \"Fine imported\" (for example \"Fine imported cotton poplin, white\"): the price of these pieces rests on high-quality imported cloth and the client should see that.
@@ -571,6 +572,8 @@ async function askClaude(ask, fetchImpl, usage, wait) {
 
 // ---------- real cloth for the looks ----------
 const MAIN = ['suit2', 'suit3', 'sherwani', 'jacket', 'coat', 'kameez_shalwar', 'kurta'];
+// Finer shirting spans a very wide price range, so of those that answer a brief only the nearer steps are offered.
+const nearer = (list, n) => list.slice().sort((a, b) => a.loose - b.loose).slice(0, n);
 const hasCloth = (p) => p && p.garment && p.garment !== 'none' && p.cloth_brief && typeof p.cloth_brief === 'object';
 
 // Pull candidates for every piece, let the stylist choose, and write the chosen cloth, its picture and its price onto the looks.
@@ -588,11 +591,13 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
       let finer = [];
       if (pi !== main && pieces[pi].garment === 'shirt' && pieces[pi].cloth_brief.kind === 'shirting') {
-        finer = await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 5, leadLoose); // a finer shirting, offered as the shirt's own step-up
+        finer = nearer(await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 10, leadLoose), 4); // a finer shirting, offered as the shirt's own step-up
       }
       if (pi === main) {
         finer = vocab.tiers
-          ? (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose))
+          ? (pieces[pi].cloth_brief.kind === 'shirting'
+            ? nearer(await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 10, leadLoose), 4)
+            : (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose)))
           : await candidates(app, pieces[pi].cloth_brief, vocab, 'finer', 8, leadLoose);
       }
       if (lead.length || finer.length) pools.push({ look: li, piece: pi, lead: lead.length ? lead : finer, finer: lead.length ? finer : [] });

@@ -113,6 +113,8 @@ async function askClaude(ask, fetchImpl, usage, wait) {
 
 // ---------- real cloth for the looks ----------
 const MAIN = ['suit2', 'suit3', 'sherwani', 'jacket', 'coat', 'kameez_shalwar', 'kurta'];
+// Finer shirting spans a very wide price range, so of those that answer a brief only the nearer steps are offered.
+const nearer = (list, n) => list.slice().sort((a, b) => a.loose - b.loose).slice(0, n);
 const hasCloth = (p) => p && p.garment && p.garment !== 'none' && p.cloth_brief && typeof p.cloth_brief === 'object';
 
 // Pull candidates for every piece, let the stylist choose, and write the chosen cloth, its picture and its price onto the looks.
@@ -130,11 +132,13 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
       let finer = [];
       if (pi !== main && pieces[pi].garment === 'shirt' && pieces[pi].cloth_brief.kind === 'shirting') {
-        finer = await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 5, leadLoose); // a finer shirting, offered as the shirt's own step-up
+        finer = nearer(await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 10, leadLoose), 4); // a finer shirting, offered as the shirt's own step-up
       }
       if (pi === main) {
         finer = vocab.tiers
-          ? (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose))
+          ? (pieces[pi].cloth_brief.kind === 'shirting'
+            ? nearer(await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 10, leadLoose), 4)
+            : (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose)))
           : await candidates(app, pieces[pi].cloth_brief, vocab, 'finer', 8, leadLoose);
       }
       if (lead.length || finer.length) pools.push({ look: li, piece: pi, lead: lead.length ? lead : finer, finer: lead.length ? finer : [] });
