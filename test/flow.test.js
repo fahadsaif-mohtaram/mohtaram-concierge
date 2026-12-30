@@ -28,7 +28,7 @@ async function executeZCQLQuery(q) {
   const wa = /whatsapp = '([^']+)'/.exec(q);
   if (wa) rows = rows.filter((r) => r.whatsapp === wa[1]);
   if (/status != 'failed'/.test(q)) rows = rows.filter((r) => r.status !== 'failed');
-  if (from === 'kv') { const k = /k = '([^']+)'/.exec(q); rows = rows.filter((r) => r.k === k[1]); }
+  if (from === 'kv') { const ks = [...q.matchAll(/k = '([^']+)'/g)].map((m) => m[1]); rows = rows.filter((r) => ks.includes(r.k)); }
   if (from === 'cloths' && /WHERE/.test(q)) {
     const kind = /kind = '(\w+)'/.exec(q); if (kind) rows = rows.filter((r) => r.kind === kind[1]);
     const le = /loose <= (\d+)/.exec(q); if (le) rows = rows.filter((r) => r.loose <= Number(le[1]));
@@ -293,6 +293,7 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   mk('500001', 'shirting', 'White', 'Plain', 2000, { fabric: 'Cotton' });
   db.kv.push({ ROWID: 'k1', k: 'cloth_vocab', v: JSON.stringify({ colours: ['Grey', 'Navy', 'White'], patterns: ['Plain', 'Check'], fabrics: ['Wool', 'Cotton'], count: 5 }) });
   db.kv.push({ ROWID: 'k2', k: 'pricing', v: JSON.stringify(CFG) });
+  db.kv.push({ ROWID: 'k3', k: 'cloth_live', v: '1' });
   const first = { reading: 'A man who wants a grey suit.', looks: [{ track: 'brief', title: 'Grey suit', why: 'Plain and useful.', step_ups: [], pieces: [
     { piece: 'Two-piece suit', cloth: 'mid-grey plain wool', cut: 'two-button', garment: 'suit2', cloth_brief: { kind: 'suiting', colours: ['Grey'], pattern: 'Plain', fabric: 'Wool', weight: 'mid' } },
     { piece: 'Shirt', cloth: 'white cotton', garment: 'shirt', cloth_brief: { kind: 'shirting', colours: ['White'], pattern: 'Plain', fabric: 'Cotton', weight: '' } },
@@ -327,5 +328,16 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   const st2 = await call(status, { method: 'GET', url: '/?run=' + s2.json.run_ref });
   assert.strictEqual(st2.json.status, 'done');
   assert.strictEqual(st2.json.looks[0].pieces[0].fabric, undefined);
+
+  // switched off: a client's run is designed without the book, while a test number still gets it
+  db.kv.splice(db.kv.findIndex((r) => r.k === 'cloth_live'), 1);
+  seen.length = 0;
+  const s3 = await call(start, { method: 'POST', body: { profile: { name: 'Cloth3' }, contact: { whatsapp: '+923011112225' } } });
+  await work.run(app, s3.json.run_ref, fetchTwo);
+  assert.ok(seen.length === 1 && !seen[0].system.includes('CLOTH BOOK'));
+  seen.length = 0;
+  const s4 = await call(start, { method: 'POST', body: { profile: { name: 'Cloth4' }, contact: { whatsapp: '+15550100123' } } });
+  await work.run(app, s4.json.run_ref, fetchTwo);
+  assert.ok(seen.length === 2 && seen[0].system.includes('CLOTH BOOK') && seen[0].max_tokens === 8000);
   db.cloths.length = 0; db.kv.length = 0;
 });

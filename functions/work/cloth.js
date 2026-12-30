@@ -151,9 +151,12 @@ async function syncCloth(app, fetchImpl) {
 
 async function loadVocab(app) {
   try {
-    const got = await app.zcql().executeZCQLQuery("SELECT v FROM kv WHERE k = 'cloth_vocab'");
-    const v = got && got[0] && got[0].kv && JSON.parse(got[0].kv.v);
-    return v && Array.isArray(v.colours) && v.colours.length ? v : null;
+    const got = await app.zcql().executeZCQLQuery("SELECT k, v FROM kv WHERE k = 'cloth_vocab' OR k = 'cloth_live'");
+    const val = (k) => { const r = (got || []).find((x) => x.kv && x.kv.k === k); return r ? r.kv.v : null; };
+    const v = JSON.parse(val('cloth_vocab'));
+    if (!(v && Array.isArray(v.colours) && v.colours.length)) return null;
+    v.live = String(val('cloth_live') || '').trim() === '1';
+    return v;
   } catch (e) { return null; }
 }
 

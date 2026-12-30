@@ -392,9 +392,12 @@ async function run(app, runRef, fetchImpl, wait) {
     profile = JSON.parse(row.profile);
     await say('gates', 'Checking the date, the season and anything you ruled out.');
     await say('reasoning', 'Weighing the occasion, your taste and what will flatter you.');
-    const vocab = await loadVocab(app); // null until the cloth book has been synced
+    // The cloth book is used once it has been synced AND switched on (kv row cloth_live = 1). Before that, only runs
+    // from a test number (+1 555 010 xxxx, numbers that cannot belong to anyone) use it, so it can be tried on the live system.
+    const book = await loadVocab(app);
+    const vocab = book && (book.live || /^\+1555010\d{4}$/.test(String(row.whatsapp || ''))) ? book : null;
     answer = await askClaude({
-      system: vocab ? playbookWithBook(vocab) : PLAYBOOK, user: userMessage(profile),
+      system: vocab ? playbookWithBook(vocab) : PLAYBOOK, user: userMessage(profile), maxTokens: vocab ? 8000 : 6000,
       check: (a) => { if (!Array.isArray(a.looks) || !a.looks.length) throw new Error('The stylist returned no looks.'); }
     }, fetchImpl, usage, wait);
     answer.looks = answer.looks.slice(0, 4);
