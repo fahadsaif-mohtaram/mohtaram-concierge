@@ -221,6 +221,38 @@ test('with CRM connected: a lead is made, the brief is mailed, and a choice is n
   assert.ok(crmCalls[1].body.data[0].Design_Details.includes('Chose: Olive field jacket (our eye)'));
   assert.ok(crmCalls[2].body.data[0].subject.includes('chose "Olive field jacket"'));
   assert.ok(/pick: choice on lead; mail sent \(crm\)/.test(saved.follow_up), saved.follow_up);
+
+  // the picture of the chosen look: drawn once, written to the run's events, returned by status
+  assert.deepStrictEqual((await call(status, { method: 'GET', url: '/?run=' + ref })).json.renders, {}); // no key, no settings: nothing is drawn
+  process.env.FLORA_API_KEY = 'sk_live_TEST';
+  db.kv.push({ ROWID: 'r1', k: 'render', v: JSON.stringify({ workspace_id: 'ws_1', project_id: 'prj_1', model: 'm1', params: { resolution: '2K' }, reference: 'https://cdn/ref.jpg', max_per_run: 1 }) });
+  const flora = [];
+  let refuse = false;
+  const fetchFlora = async (url, opt) => {
+    if (!url.startsWith('https://app.flora.ai/')) return fetchAll(url, opt);
+    flora.push({ url, body: opt.body ? JSON.parse(opt.body) : null, auth: opt.headers.Authorization, idem: opt.headers['Idempotency-Key'] });
+    if (refuse) return { ok: false, status: 403, json: async () => ({ error: { code: 'forbidden' } }) };
+    if (url.endsWith('/generate')) return { ok: true, status: 201, json: async () => ({ run_id: 'run_1', poll_url: 'https://app.flora.ai/api/v1/runs/run_1', charged_cost: 0.18 }) };
+    return { ok: true, status: 200, json: async () => (flora.filter((f) => f.url.endsWith('/runs/run_1')).length < 2 ? { status: 'running' } : { status: 'completed', outputs: [{ url: 'https://media.flora.ai/x.png' }] }) };
+  };
+  await work.runPick(app, ref, fetchFlora, 0);
+  const gen = flora[0];
+  assert.deepStrictEqual([gen.auth, gen.idem, gen.body.type, gen.body.workspace_id, gen.body.project_id, gen.body.model, gen.body.params.image_url, gen.body.params.resolution, gen.body.add_to_canvas],
+    ['Bearer sk_live_TEST', ref + '-1', 'image', 'ws_1', 'prj_1', 'm1', 'https://cdn/ref.jpg', '2K', false]);
+  assert.ok(gen.body.prompt.includes('He now wears') && !gen.body.prompt.includes('undefined') && gen.body.prompt.includes('no logos'));
+  assert.strictEqual(flora.length, 3); // one start, two polls
+  assert.deepStrictEqual((await call(status, { method: 'GET', url: '/?run=' + ref })).json.renders, { 1: { status: 'done', url: 'https://media.flora.ai/x.png' } });
+  assert.ok(saved.follow_up.endsWith('render drawn ($0.18)'), saved.follow_up);
+  await work.runPick(app, ref, fetchFlora, 0); // the same look again is not drawn twice
+  await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=0' });
+  await work.runPick(app, ref, fetchFlora, 0); // another look in the same run: the limit of one picture holds
+  assert.strictEqual(flora.length, 3);
+  db.kv.find((r) => r.k === 'render').v = JSON.stringify({ workspace_id: 'ws_1', project_id: 'prj_1', model: 'm1', max_per_run: 2 });
+  refuse = true;
+  await work.runPick(app, ref, fetchFlora, 0); // FLORA says no: recorded, and the client's page is told
+  assert.strictEqual((await call(status, { method: 'GET', url: '/?run=' + ref })).json.renders[0].status, 'failed');
+  assert.ok(/render failed: FLORA 403: forbidden$/.test(saved.follow_up), saved.follow_up);
+  delete process.env.FLORA_API_KEY; db.kv.length = 0;
   delete app.connections;
 });
 

@@ -360,6 +360,97 @@ function clothCard(c, garment, cfg) {
   return card;
 }
 
+// The picture of the look a client chose: one rendered visualisation, drawn by FLORA from the look's own words.
+// Settings are one row of the Data Store (table kv, key "render"), so they can change without new code:
+//   { "on": true, "workspace_id": "ws_...", "project_id": "prj_...", "model": "...", "params": { ... },
+//     "reference": "https://... the picture of the man and the room every render starts from", "max_per_run": 1 }
+// The key is the function's FLORA_API_KEY variable. Without the row or the key, nothing is drawn.
+
+const FLORA = 'https://app.flora.ai/api/v1';
+const HEAD = 'Fashion lookbook photograph. Same man, face, hair, straight-on standing pose with arms relaxed at his sides, full-length framing, cream plaster wall, pale stone floor and soft daylight as the reference image. Replace all of his clothing and shoes. He now wears ';
+const TAIL = ' Each garment is cut from one cloth only. Photorealistic, true-to-life cloth texture, full figure from head to shoes in frame, no text, no logos, no brand marks.';
+const plain = (s) => String(s || '').replace(/\s+/g, ' ').replace(/[<>]/g, '').trim();
+
+async function loadRenderSettings(app) {
+  try {
+    const got = await app.zcql().executeZCQLQuery("SELECT v FROM kv WHERE k = 'render'");
+    const v = got && got[0] && got[0].kv && JSON.parse(got[0].kv.v);
+    return v && v.on !== false && v.workspace_id && v.project_id && v.model ? v : null;
+  } catch (e) { return null; }
+}
+
+// The look in one paragraph. Mill and book names are left out on purpose: only what the cloth looks like goes to the model.
+function renderPrompt(look) {
+  const parts = (Array.isArray(look.pieces) ? look.pieces : []).slice(0, 7).map((p) => {
+    const f = p.fabric;
+    return plain(p.piece) + ': ' + plain(p.cloth) + (f && f.detail ? ' (' + plain(f.detail) + ')' : '') + (p.cut ? ', ' + plain(p.cut) : '');
+  }).filter((t) => t.length > 3);
+  return HEAD + parts.join('; ').slice(0, 1400) + '.' + TAIL;
+}
+
+// Starts one image and waits for it. Returns { url, cost } or throws with a short reason.
+async function drawWithFlora(key, cfg, prompt, idem, fetchImpl, pause, maxWait) {
+  const headers = { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', 'Idempotency-Key': idem };
+  const params = Object.assign({}, cfg.params || {}, cfg.reference ? { image_url: cfg.reference } : {});
+  const res = await fetchImpl(FLORA + '/generate', { method: 'POST', headers, body: JSON.stringify({
+    type: 'image', prompt, workspace_id: cfg.workspace_id, project_id: cfg.project_id, model: cfg.model, params, add_to_canvas: false
+  }) });
+  const started = await res.json().catch(() => ({}));
+  if (!res.ok || !started.run_id) {
+    const why = (started.error && (started.error.code || started.error.message || started.error)) || started.code || started.message || '';
+    throw new Error('FLORA ' + res.status + (why ? ': ' + String(why).slice(0, 80) : ''));
+  }
+  const poll = String(started.poll_url || '').startsWith(FLORA + '/') ? started.poll_url : FLORA + '/runs/' + encodeURIComponent(started.run_id);
+  const until = Date.now() + (maxWait === undefined ? 300000 : maxWait);
+  for (;;) {
+    await new Promise((r) => setTimeout(r, pause === undefined ? 10000 : pause));
+    const got = await fetchImpl(poll, { headers: { Authorization: 'Bearer ' + key } });
+    const run = await got.json().catch(() => ({}));
+    if (run.status === 'completed') {
+      const out = (Array.isArray(run.outputs) ? run.outputs : []).find((o) => o && /^https:\/\//.test(String(o.url || '')));
+      if (!out) throw new Error('FLORA finished without a picture');
+      return { url: String(out.url).slice(0, 900), cost: Number(run.charged_cost !== undefined ? run.charged_cost : started.charged_cost) || 0 };
+    }
+    if (run.status === 'failed') throw new Error('FLORA run failed' + (run.error_code ? ': ' + String(run.error_code).slice(0, 60) : ''));
+    if (Date.now() > until) throw new Error('FLORA took too long');
+  }
+}
+
+// Draws the chosen look once. Every step is written to run_events (kind "render"), which is what the page reads.
+async function renderLook(app, runRef, index, fetchImpl, pause, maxWait) {
+  const key = String(process.env.FLORA_API_KEY || '').trim();
+  const cfg = await loadRenderSettings(app);
+  if (!key || !cfg) return '';
+  const rows = await app.zcql().executeZCQLQuery(
+    "SELECT kind, detail, CREATEDTIME FROM run_events WHERE run_ref = '" + runRef + "' ORDER BY CREATEDTIME ASC LIMIT 0, 200");
+  const looks = [];
+  const state = {};
+  for (const r of (rows || [])) {
+    const ev = r.run_events;
+    if (!ev) continue;
+    let v = null;
+    try { v = JSON.parse(ev.detail); } catch (e) { v = null; }
+    if (ev.kind === 'look' && v) looks.push(v);
+    if (ev.kind === 'render' && v) state[v.index] = v.status;
+  }
+  const look = looks[index];
+  if (!look || state[index] === 'done' || state[index] === 'working') return '';
+  const used = Object.keys(state).filter((k) => state[k] === 'done' || state[k] === 'working').length;
+  if (used >= (Number(cfg.max_per_run) || 1)) return 'render: limit for this run reached';
+  const events = app.datastore().table('run_events');
+  const note = (status, more) => events.insertRow({ run_ref: runRef, kind: 'render', step: status, detail: JSON.stringify(Object.assign({ index, status }, more || {})) });
+  await note('working');
+  try {
+    const done = await drawWithFlora(key, cfg, renderPrompt(look), runRef + '-' + index, fetchImpl, pause, maxWait);
+    await note('done', { url: done.url });
+    return 'render drawn' + (done.cost ? ' ($' + done.cost.toFixed(2) + ')' : '');
+  } catch (e) {
+    const why = String((e && e.message) || e).slice(0, 120);
+    await note('failed', { why });
+    return 'render failed: ' + why;
+  }
+}
+
 // work: the background job (up to 15 minutes).
 // 1. A new run: style card in, looks and designer's notes out. Then the atelier is told: a lead in Zoho CRM and an email.
 // 2. action "pick": the client chose a look; the lead and the atelier are told.
@@ -711,7 +802,7 @@ async function followUp(app, fetchImpl, row, profile, answer, runRef) {
 }
 
 // The client chose a look: note it on the lead and tell the atelier.
-async function runPick(app, runRef, fetchImpl) {
+async function runPick(app, runRef, fetchImpl, pause, maxWait) {
   const found = await app.zcql().executeZCQLQuery(
     "SELECT ROWID, client_name, whatsapp, city, picked, lead_id, follow_up FROM runs WHERE run_ref = '" + runRef + "'");
   const row = found && found[0] && found[0].runs;
@@ -738,9 +829,12 @@ async function runPick(app, runRef, fetchImpl) {
     (wa ? '<p><a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' + (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' : '') +
     '<p style="color:#777;font-size:12px">Run ' + esc(runRef) + '. The page then offers the client a fitting or a video consultation. The full brief is in the earlier email and on the lead.</p></div>';
   notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' chose "' + title + '"', html));
-  await app.datastore().table('runs').updateRow({
-    ROWID: row.ROWID, follow_up: ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245)
-  });
+  const follow = () => ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245);
+  await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() });
+  // Last, because it takes a minute or two: the picture of the look he chose.
+  let drawn = '';
+  try { drawn = await renderLook(app, runRef, Number(bits[0]), fetchImpl, pause, maxWait); } catch (e) { drawn = 'render failed: ' + String((e && e.message) || e).slice(0, 80); }
+  if (drawn) { notes.push(drawn); await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() }); }
 }
 
 async function run(app, runRef, fetchImpl, wait) {
@@ -830,6 +924,8 @@ module.exports = async (jobData, context) => {
 };
 module.exports.run = run;
 module.exports.runPick = runPick;
+module.exports.renderPrompt = renderPrompt;
+module.exports.loadRenderSettings = loadRenderSettings;
 module.exports.extractJson = extractJson;
 module.exports.briefText = briefText;
 module.exports.chooseCloth = chooseCloth;

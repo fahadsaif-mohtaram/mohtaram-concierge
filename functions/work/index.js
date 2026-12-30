@@ -6,6 +6,7 @@
 const catalyst = require('zcatalyst-sdk-node');
 const { PLAYBOOK, userMessage, playbookWithBook, CHOOSER } = require('./prompt');
 const { loadPricing, stepAllowed, syncCloth, loadVocab, candidates, clothLine, clothCard } = require('./cloth');
+const { renderLook, renderPrompt, loadRenderSettings } = require('./render');
 const EDGE = ' (at a rounding edge: Zoho may say one step less)';
 const RANGE = (t) => ({ house: ' [house cloth]', mill: ' [mill cloth]', premium: ' [premium mill]' }[t] || '');
 
@@ -352,7 +353,7 @@ async function followUp(app, fetchImpl, row, profile, answer, runRef) {
 }
 
 // The client chose a look: note it on the lead and tell the atelier.
-async function runPick(app, runRef, fetchImpl) {
+async function runPick(app, runRef, fetchImpl, pause, maxWait) {
   const found = await app.zcql().executeZCQLQuery(
     "SELECT ROWID, client_name, whatsapp, city, picked, lead_id, follow_up FROM runs WHERE run_ref = '" + runRef + "'");
   const row = found && found[0] && found[0].runs;
@@ -379,9 +380,12 @@ async function runPick(app, runRef, fetchImpl) {
     (wa ? '<p><a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' + (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' : '') +
     '<p style="color:#777;font-size:12px">Run ' + esc(runRef) + '. The page then offers the client a fitting or a video consultation. The full brief is in the earlier email and on the lead.</p></div>';
   notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' chose "' + title + '"', html));
-  await app.datastore().table('runs').updateRow({
-    ROWID: row.ROWID, follow_up: ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245)
-  });
+  const follow = () => ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245);
+  await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() });
+  // Last, because it takes a minute or two: the picture of the look he chose.
+  let drawn = '';
+  try { drawn = await renderLook(app, runRef, Number(bits[0]), fetchImpl, pause, maxWait); } catch (e) { drawn = 'render failed: ' + String((e && e.message) || e).slice(0, 80); }
+  if (drawn) { notes.push(drawn); await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() }); }
 }
 
 async function run(app, runRef, fetchImpl, wait) {
@@ -471,6 +475,8 @@ module.exports = async (jobData, context) => {
 };
 module.exports.run = run;
 module.exports.runPick = runPick;
+module.exports.renderPrompt = renderPrompt;
+module.exports.loadRenderSettings = loadRenderSettings;
 module.exports.extractJson = extractJson;
 module.exports.briefText = briefText;
 module.exports.chooseCloth = chooseCloth;

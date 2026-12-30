@@ -91,13 +91,14 @@ module.exports = async (req, res) => {
       "' ORDER BY CREATEDTIME ASC LIMIT 0, 200");
     const events = (rows || []).map((r) => r.run_events).filter(Boolean);
 
-    const out = { run_ref: runRef, status: run.status, progress: [], looks: [], trace: [], reading: null, questions_for_fahad: [] };
+    const out = { run_ref: runRef, status: run.status, progress: [], looks: [], trace: [], reading: null, questions_for_fahad: [], renders: {} };
     for (const ev of events) {
       if (ev.kind === 'progress') out.progress.push({ step: ev.step, line: ev.line, at: ev.CREATEDTIME });
       else if (ev.kind === 'look') { const v = parse(ev.detail); if (v) out.looks.push(v); }
       else if (ev.kind === 'trace') { const v = parse(ev.detail); if (v) out.trace = out.trace.concat(v); }
       else if (ev.kind === 'reading') { const v = parse(ev.detail); if (v) { out.reading = v.reading; out.gates = v.gates; out.frame = v.frame; } }
       else if (ev.kind === 'questions') { const v = parse(ev.detail); if (v) out.questions_for_fahad = v; }
+      else if (ev.kind === 'render') { const v = parse(ev.detail); if (v && Number.isInteger(v.index)) out.renders[v.index] = v.url ? { status: v.status, url: v.url } : { status: v.status }; }
     }
     if (run.status === 'failed') out.error = 'The stylist could not finish this run.';
 
