@@ -102,6 +102,30 @@ function clothRow(p) {
 }
 
 // ---------- the sync: shop -> Data Store ----------
+// ---------- the three ranges of cloth ----------
+// Fahad, 30 Dec 2026: house cloths, branded mill cloths, premium mill cloths. Which mill sits where is one settings row
+// (table kv, key "tiers"): {"house": ["..."], "premium": ["..."]}; every other mill is a branded mill ("mill").
+const TIER_RANK = { house: 0, mill: 1, premium: 2 };
+async function loadTiers(app) {
+  try {
+    const got = await app.zcql().executeZCQLQuery("SELECT v FROM kv WHERE k = 'tiers'");
+    const v = got && got[0] && got[0].kv && JSON.parse(got[0].kv.v);
+    return v && Array.isArray(v.house) && Array.isArray(v.premium) ? v : null;
+  } catch (e) { return null; }
+}
+function tierOf(mill, tiers) {
+  if (!tiers) return '';
+  const m = String(mill || '').trim().toLowerCase();
+  const has = (list) => list.some((x) => String(x).trim().toLowerCase() === m);
+  return has(tiers.premium) ? 'premium' : (has(tiers.house) ? 'house' : 'mill');
+}
+// May cloth `up` be offered as a step-up from cloth `from`? Its own range or the one directly above, never two above.
+function stepAllowed(from, up) {
+  const a = TIER_RANK[from && from.tier], b = TIER_RANK[up && up.tier];
+  if (a === undefined || b === undefined) return true; // ranges not set: no ceiling
+  return b >= a && b <= a + 1;
+}
+
 async function syncCloth(app, fetchImpl) {
   const rows = new Map();
   for (let page = 1; page <= 80; page += 1) {
@@ -113,6 +137,8 @@ async function syncCloth(app, fetchImpl) {
     await new Promise((r) => setTimeout(r, 250));
   }
   if (rows.size < (Number(process.env.CLOTH_MIN) || 3000)) throw new Error('only ' + rows.size + ' cloths read from the shop; nothing was changed');
+  const tiers = await loadTiers(app);
+  if (tiers) for (const row of rows.values()) row.tier = tierOf(row.mill, tiers);
 
   const table = app.datastore().table('cloths');
   const zcql = app.zcql();
@@ -140,7 +166,7 @@ async function syncCloth(app, fetchImpl) {
     for (const row of rows.values()) for (const v of (split ? String(row[key]).split(/\s*,\s*/) : [row[key]])) if (v) c[v] = (c[v] || 0) + 1;
     return Object.keys(c).sort((a, b) => c[b] - c[a]).filter((k) => c[k] >= 3).slice(0, 40);
   };
-  const vocab = { colours: count('colour', true), patterns: count('pattern'), fabrics: count('fabric'), count: rows.size, at: new Date().toISOString() };
+  const vocab = { colours: count('colour', true), patterns: count('pattern'), fabrics: count('fabric'), count: rows.size, tiers: !!tiers, at: new Date().toISOString() };
   const kv = app.datastore().table('kv');
   const old = await zcql.executeZCQLQuery("SELECT ROWID FROM kv WHERE k = 'cloth_vocab'");
   const text = JSON.stringify(vocab).slice(0, 9500);
@@ -162,8 +188,9 @@ async function loadVocab(app) {
 
 // ---------- candidates for one piece ----------
 const safe = (s) => String(s || '').replace(/[^A-Za-z0-9 &'-]/g, '').replace(/'/g, "''").trim().slice(0, 40);
-const COLS = 'sku, title, kind, collection, fabric, pattern, colour, shade, weight, composition, loose, image, handle';
-// brief: {kind, colours:[...], pattern, fabric, weight:'light|mid|heavy'}. band: 'lead' (inside the lead price) or 'finer' (above it);
+const COLS = 'sku, title, kind, mill, collection, fabric, pattern, colour, shade, weight, composition, loose, image, handle';
+// brief: {kind, colours:[...], pattern, fabric, weight:'light|mid|heavy'}. band: 'lead' (inside the lead price), 'finer' (above it), or
+// 'mill' / 'premium' (above it and in that range of cloth; the book must carry the tier column);
 // leadLoose is the loose price a metre that divides the two (0 = no band).
 // Asks the book with every wish first, then drops wishes one at a time (fabric, weight, pattern) until enough cloths answer.
 async function candidates(app, brief, vocab, band, want, leadLoose) {
@@ -173,8 +200,10 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   const fabric = vocab.fabrics.includes(brief.fabric) ? safe(brief.fabric) : '';
   const weight = { light: 'weight > 0 AND weight < 240', mid: 'weight >= 240 AND weight <= 300', heavy: 'weight > 300' }[brief.weight] || '';
   const lead = Math.round(Number(leadLoose) || 0);
-  if (band === 'finer' && (!lead || kind === 'shirting')) return [];
-  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'finer' ? 'loose > ' + lead : 'loose > 0 AND loose <= ' + lead);
+  const ranged = band === 'mill' || band === 'premium';
+  if (band !== 'lead' && (!lead || kind === 'shirting')) return [];
+  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  const cols = COLS + (vocab.tiers ? ', tier' : '');
   const tries = [[fabric, weight, pattern], [fabric, '', pattern], ['', '', pattern], ['', '', '']];
   const seen = new Map();
   for (const [f, w, p] of tries) {
@@ -188,7 +217,7 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
       if (seen.size >= want) break;
       let got = [];
       try {
-        got = await app.zcql().executeZCQLQuery('SELECT ' + COLS + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + want);
+        got = await app.zcql().executeZCQLQuery('SELECT ' + cols + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + want);
       } catch (e) { got = []; }
       for (const g of (Array.isArray(got) ? got : [])) if (g.cloths && seen.size < want) seen.set(String(g.cloths.sku), g.cloths);
     }
@@ -198,7 +227,7 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
 }
 
 // One line a model can read: code, what it is, and the price per metre.
-const clothLine = (c) => c.sku + ' | ' + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
+const clothLine = (c) => c.sku + ' | ' + (c.tier ? '[' + c.tier + '] ' : '') + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
 function clothCard(c, garment, cfg) {
   const card = {
@@ -206,8 +235,9 @@ function clothCard(c, garment, cfg) {
     detail: [c.pattern, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', '),
     price: garmentPrice(garment, c, cfg)
   };
+  if (c.tier) card.tier = c.tier;
   if (priceEdge(garment, c, cfg)) card.edge = true; // for the atelier's eyes: the true price may be one rounding step lower
   return card;
 }
 
-module.exports = { loadPricing, landedFromLoose, garmentPrice, priceEdge, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard };
+module.exports = { loadPricing, loadTiers, tierOf, stepAllowed, landedFromLoose, garmentPrice, priceEdge, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard };

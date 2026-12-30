@@ -112,6 +112,7 @@ const CHOOSER = `You are the Mohtaram Concierge stylist, the working method of F
 For each piece you are given the cloths that answered your brief. For the main piece of each look you are also given finer cloths.
 - Choose one cloth for each piece: the one that best serves the look's idea, the client's card and the colours of the other pieces in that look. Keep the rules of dress: when two patterns meet, vary their kind and scale and let only one be bold; darker, greyer shades are more formal.
 - Different looks should not all use the same cloth unless the looks differ only in cut.
+- Cloth comes in three ranges, shown in square brackets where known: house, then mill (branded mills), then premium (the premium mills). A step-up may come from the range of the cloth you chose for that piece or from the one range directly above it, never two ranges above: from a house cloth step up to a mill cloth, from a mill cloth to a finer mill cloth or a premium one. A step-up must cost more a metre than the cloth you chose. When you offer two, make the first the smaller step.
 - Then offer at most two finer cloths for the main piece of each look as step-ups, each with one caption of 25 words or fewer giving the benefit in wear terms (warmth, drape, crease recovery, how many months it works, how it feels) and the honest trade-off where there is one. No superlatives, and never a price.
 - Use only the codes listed for that piece. If nothing listed suits a piece, give "" as its code.
 - "cloth" is how you describe the chosen cloth to the client in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it.
@@ -221,6 +222,30 @@ function clothRow(p) {
 }
 
 // ---------- the sync: shop -> Data Store ----------
+// ---------- the three ranges of cloth ----------
+// Fahad, 30 Dec 2026: house cloths, branded mill cloths, premium mill cloths. Which mill sits where is one settings row
+// (table kv, key "tiers"): {"house": ["..."], "premium": ["..."]}; every other mill is a branded mill ("mill").
+const TIER_RANK = { house: 0, mill: 1, premium: 2 };
+async function loadTiers(app) {
+  try {
+    const got = await app.zcql().executeZCQLQuery("SELECT v FROM kv WHERE k = 'tiers'");
+    const v = got && got[0] && got[0].kv && JSON.parse(got[0].kv.v);
+    return v && Array.isArray(v.house) && Array.isArray(v.premium) ? v : null;
+  } catch (e) { return null; }
+}
+function tierOf(mill, tiers) {
+  if (!tiers) return '';
+  const m = String(mill || '').trim().toLowerCase();
+  const has = (list) => list.some((x) => String(x).trim().toLowerCase() === m);
+  return has(tiers.premium) ? 'premium' : (has(tiers.house) ? 'house' : 'mill');
+}
+// May cloth `up` be offered as a step-up from cloth `from`? Its own range or the one directly above, never two above.
+function stepAllowed(from, up) {
+  const a = TIER_RANK[from && from.tier], b = TIER_RANK[up && up.tier];
+  if (a === undefined || b === undefined) return true; // ranges not set: no ceiling
+  return b >= a && b <= a + 1;
+}
+
 async function syncCloth(app, fetchImpl) {
   const rows = new Map();
   for (let page = 1; page <= 80; page += 1) {
@@ -232,6 +257,8 @@ async function syncCloth(app, fetchImpl) {
     await new Promise((r) => setTimeout(r, 250));
   }
   if (rows.size < (Number(process.env.CLOTH_MIN) || 3000)) throw new Error('only ' + rows.size + ' cloths read from the shop; nothing was changed');
+  const tiers = await loadTiers(app);
+  if (tiers) for (const row of rows.values()) row.tier = tierOf(row.mill, tiers);
 
   const table = app.datastore().table('cloths');
   const zcql = app.zcql();
@@ -259,7 +286,7 @@ async function syncCloth(app, fetchImpl) {
     for (const row of rows.values()) for (const v of (split ? String(row[key]).split(/\s*,\s*/) : [row[key]])) if (v) c[v] = (c[v] || 0) + 1;
     return Object.keys(c).sort((a, b) => c[b] - c[a]).filter((k) => c[k] >= 3).slice(0, 40);
   };
-  const vocab = { colours: count('colour', true), patterns: count('pattern'), fabrics: count('fabric'), count: rows.size, at: new Date().toISOString() };
+  const vocab = { colours: count('colour', true), patterns: count('pattern'), fabrics: count('fabric'), count: rows.size, tiers: !!tiers, at: new Date().toISOString() };
   const kv = app.datastore().table('kv');
   const old = await zcql.executeZCQLQuery("SELECT ROWID FROM kv WHERE k = 'cloth_vocab'");
   const text = JSON.stringify(vocab).slice(0, 9500);
@@ -281,8 +308,9 @@ async function loadVocab(app) {
 
 // ---------- candidates for one piece ----------
 const safe = (s) => String(s || '').replace(/[^A-Za-z0-9 &'-]/g, '').replace(/'/g, "''").trim().slice(0, 40);
-const COLS = 'sku, title, kind, collection, fabric, pattern, colour, shade, weight, composition, loose, image, handle';
-// brief: {kind, colours:[...], pattern, fabric, weight:'light|mid|heavy'}. band: 'lead' (inside the lead price) or 'finer' (above it);
+const COLS = 'sku, title, kind, mill, collection, fabric, pattern, colour, shade, weight, composition, loose, image, handle';
+// brief: {kind, colours:[...], pattern, fabric, weight:'light|mid|heavy'}. band: 'lead' (inside the lead price), 'finer' (above it), or
+// 'mill' / 'premium' (above it and in that range of cloth; the book must carry the tier column);
 // leadLoose is the loose price a metre that divides the two (0 = no band).
 // Asks the book with every wish first, then drops wishes one at a time (fabric, weight, pattern) until enough cloths answer.
 async function candidates(app, brief, vocab, band, want, leadLoose) {
@@ -292,8 +320,10 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   const fabric = vocab.fabrics.includes(brief.fabric) ? safe(brief.fabric) : '';
   const weight = { light: 'weight > 0 AND weight < 240', mid: 'weight >= 240 AND weight <= 300', heavy: 'weight > 300' }[brief.weight] || '';
   const lead = Math.round(Number(leadLoose) || 0);
-  if (band === 'finer' && (!lead || kind === 'shirting')) return [];
-  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'finer' ? 'loose > ' + lead : 'loose > 0 AND loose <= ' + lead);
+  const ranged = band === 'mill' || band === 'premium';
+  if (band !== 'lead' && (!lead || kind === 'shirting')) return [];
+  const price = (kind === 'shirting' || !lead) ? 'loose > 0' : (band === 'lead' ? 'loose > 0 AND loose <= ' + lead : 'loose > ' + lead + (ranged ? " AND tier = '" + band + "'" : ''));
+  const cols = COLS + (vocab.tiers ? ', tier' : '');
   const tries = [[fabric, weight, pattern], [fabric, '', pattern], ['', '', pattern], ['', '', '']];
   const seen = new Map();
   for (const [f, w, p] of tries) {
@@ -307,7 +337,7 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
       if (seen.size >= want) break;
       let got = [];
       try {
-        got = await app.zcql().executeZCQLQuery('SELECT ' + COLS + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + want);
+        got = await app.zcql().executeZCQLQuery('SELECT ' + cols + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + want);
       } catch (e) { got = []; }
       for (const g of (Array.isArray(got) ? got : [])) if (g.cloths && seen.size < want) seen.set(String(g.cloths.sku), g.cloths);
     }
@@ -317,7 +347,7 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
 }
 
 // One line a model can read: code, what it is, and the price per metre.
-const clothLine = (c) => c.sku + ' | ' + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
+const clothLine = (c) => c.sku + ' | ' + (c.tier ? '[' + c.tier + '] ' : '') + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
 function clothCard(c, garment, cfg) {
   const card = {
@@ -325,6 +355,7 @@ function clothCard(c, garment, cfg) {
     detail: [c.pattern, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', '),
     price: garmentPrice(garment, c, cfg)
   };
+  if (c.tier) card.tier = c.tier;
   if (priceEdge(garment, c, cfg)) card.edge = true; // for the atelier's eyes: the true price may be one rounding step lower
   return card;
 }
@@ -335,6 +366,7 @@ function clothCard(c, garment, cfg) {
 // No cloth lookup, no prices, no renders yet.
 const catalyst = require('zcatalyst-sdk-node');
 const EDGE = ' (at a rounding edge: Zoho may say one step less)';
+const RANGE = (t) => ({ house: ' [house cloth]', mill: ' [mill cloth]', premium: ' [premium mill]' }[t] || '');
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -454,7 +486,12 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     for (let pi = 0; pi < pieces.length; pi += 1) {
       if (!hasCloth(pieces[pi])) continue;
       const lead = await candidates(app, pieces[pi].cloth_brief, vocab, 'lead', 14, leadLoose);
-      const finer = pi === main ? await candidates(app, pieces[pi].cloth_brief, vocab, 'finer', 8, leadLoose) : [];
+      let finer = [];
+      if (pi === main) {
+        finer = vocab.tiers
+          ? (await candidates(app, pieces[pi].cloth_brief, vocab, 'mill', 7, leadLoose)).concat(await candidates(app, pieces[pi].cloth_brief, vocab, 'premium', 5, leadLoose))
+          : await candidates(app, pieces[pi].cloth_brief, vocab, 'finer', 8, leadLoose);
+      }
       if (lead.length || finer.length) pools.push({ look: li, piece: pi, lead: lead.length ? lead : finer, finer: lead.length ? finer : [] });
     }
   }
@@ -466,7 +503,7 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       const p = l.pieces[pool.piece];
       lines.push('  PIECE ' + pool.piece + ': ' + (p.piece || '') + '. You asked for: ' + (p.cloth || '') + (p.cut ? '. Cut: ' + p.cut : ''));
       pool.lead.forEach((c) => lines.push('    ' + clothLine(c)));
-      if (pool.finer.length) { lines.push('    Finer cloths for this piece (step-ups only):'); pool.finer.forEach((c) => lines.push('    ' + clothLine(c))); }
+      if (pool.finer.length) { lines.push('    Finer cloths for this piece (step-ups only' + (vocab.tiers ? '; the range is in square brackets' : '') + '):'); pool.finer.forEach((c) => lines.push('    ' + clothLine(c))); }
     }
     lines.push('');
   });
@@ -475,6 +512,7 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     check: (a) => { if (!Array.isArray(a.choices) || !a.choices.length) throw new Error('The stylist chose no cloth.'); }
   }, fetchImpl, usage, 2000);
   let chosen = 0;
+  const picked = new Map(); // 'look:piece' -> the cloth chosen for it
   for (const ch of pick.choices) {
     const pool = pools.find((x) => x.look === Number(ch.look) && x.piece === Number(ch.piece));
     const c = pool && pool.lead.find((x) => x.sku === String(ch.sku || ''));
@@ -482,6 +520,7 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     const p = answer.looks[pool.look].pieces[pool.piece];
     if (ch.cloth) p.cloth = String(ch.cloth).slice(0, 160);
     p.fabric = clothCard(c, p.garment, cfg);
+    picked.set(pool.look + ':' + pool.piece, c);
     chosen += 1;
   }
   if (!chosen) throw new Error('none of the chosen codes were in the lists given');
@@ -491,11 +530,15 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
     const ups = [];
     for (const u of (Array.isArray(pick.step_ups) ? pick.step_ups : [])) {
       const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
-      if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku)) {
+      const from = picked.get(li + ':' + l.main_piece);
+      // a step-up stays within one range of the chosen cloth, and must cost more than it
+      if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku) && stepAllowed(from, c) && !(from && c.loose <= from.loose)) {
         const card = clothCard(c, main.garment, cfg);
-        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price }, card.edge ? { edge: true } : {}));
+        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price, loose: c.loose }, card.edge ? { edge: true } : {}, card.tier ? { tier: card.tier } : {}));
       }
     }
+    ups.sort((a, b) => a.loose - b.loose);
+    ups.forEach((u) => { delete u.loose; });
     l.step_ups = ups;
     const priced = (l.pieces || []).filter((p) => p.fabric && p.fabric.price > 0);
     l.total = priced.reduce((t, p) => t + p.fabric.price, 0);
@@ -536,9 +579,9 @@ function briefText(row, profile, answer, runRef) {
   out.push('', 'Looks shown:');
   (answer.looks || []).slice(0, 4).forEach((l, i) => {
     out.push((i + 1) + '. ' + (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + l.differs_by : '') + ')' + (l.why ? ': ' + l.why : ''));
-    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
+    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + RANGE(x.fabric.tier) + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
     if (l.total) out.push('   priced pieces come to ' + rupees(l.total));
-    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')));
+    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + RANGE(x.tier) + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')));
   });
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   if (q.length) { out.push('', 'Where the stylist was least sure:'); q.forEach((x) => out.push('- ' + x)); }
@@ -550,8 +593,8 @@ function briefHtml(row, profile, answer, runRef, leadId) {
   const rows = cardLines(row, profile).map(([k, v]) => '<tr><td style="padding:2px 14px 2px 0;color:#777;vertical-align:top;white-space:nowrap">' + esc(k) + '</td><td style="padding:2px 0">' + esc(v) + '</td></tr>').join('');
   const looks = (answer.looks || []).slice(0, 4).map((l, i) =>
     '<p style="margin:14px 0 4px"><b>' + (i + 1) + '. ' + esc(l.title) + '</b> <span style="color:#777">(' + esc(TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + esc(l.differs_by) : '') + ')</span><br>' + esc(l.why) + '</p><ul style="margin:0 0 0 18px;padding:0">' +
-    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
-    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
+    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + RANGE(x.fabric.tier) + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
+    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + RANGE(x.tier) + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
     (l.total ? '<p style="margin:4px 0 0;color:#555">Priced pieces come to ' + rupees(l.total) + (l.unpriced ? '; ' + l.unpriced + ' more priced at the consultation' : '') + '.</p>' : '')).join('');
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   return '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px">' +

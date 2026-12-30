@@ -36,6 +36,7 @@ async function executeZCQLQuery(q) {
     const cols = [...q.matchAll(/colour LIKE '\*([^*]+)\*'/g)].map((m) => m[1]); if (cols.length) rows = rows.filter((r) => cols.some((c) => r.colour.includes(c)));
     const pat = /pattern = '([^']+)'/.exec(q); if (pat) rows = rows.filter((r) => r.pattern === pat[1]);
     const fab = /fabric = '([^']+)'/.exec(q); if (fab) rows = rows.filter((r) => r.fabric === fab[1]);
+    const tier = /tier = '(\w+)'/.exec(q); if (tier) rows = rows.filter((r) => r.tier === tier[1]);
     const lo = /rnd >= (\d+)/.exec(q); if (lo) rows = rows.filter((r) => r.rnd >= Number(lo[1]));
     const hi = /rnd < (\d+)/.exec(q); if (hi) rows = rows.filter((r) => r.rnd < Number(hi[1]));
   }
@@ -277,21 +278,25 @@ test('the sync reads the shop into the book and notes the words it found', async
     variants: [{ sku, price: '1000.00' }], images: [{ src: 'https://cdn/' + sku + '.jpg' }] });
   const pages = [[product('1', 'Grey', 'Plain'), product('2', 'Grey', 'Plain'), product('3', 'Grey', 'Plain'), { product_type: 'Shoes', variants: [{ sku: 'x', price: '1' }] }], []];
   db.cloths.push({ ROWID: 'old', sku: '9', loose: 500, kind: 'suiting' }, { ROWID: 'keep', sku: '1', loose: 1, kind: 'suiting' });
+  db.kv.push({ ROWID: 't1', k: 'tiers', v: JSON.stringify({ house: ['mill'], premium: ['Grand Mill'] }) });
   const out = await cloth.syncCloth(app, async (url) => ({ ok: true, status: 200, json: async () => ({ products: pages[Number(/page=(\d+)/.exec(url)[1]) - 1] }) }));
   assert.deepStrictEqual(out, { read: 3, added: 2, updated: 1, gone: 1 });
   assert.strictEqual(db.cloths.find((c) => c.sku === '9').loose, 0);      // no longer in the shop: cannot be chosen
   assert.strictEqual(db.cloths.find((c) => c.sku === '1').loose, 2000);   // price brought up to date
   const vocab = await cloth.loadVocab(app);
-  assert.deepStrictEqual([vocab.colours, vocab.patterns, vocab.fabrics, vocab.count], [['Grey'], ['Plain'], ['Wool'], 3]);
+  assert.deepStrictEqual([vocab.colours, vocab.patterns, vocab.fabrics, vocab.count, vocab.tiers], [['Grey'], ['Plain'], ['Wool'], 3, true]);
+  assert.strictEqual(db.cloths.find((c) => c.sku === '2').tier, 'house'); // the vendor 'Mill' is on the house list
+  assert.deepStrictEqual(['Grand Mill', 'Some Other Mill', 'mill'].map((m) => cloth.tierOf(m, { house: ['mill'], premium: ['Grand Mill'] })), ['premium', 'mill', 'house']);
+  assert.deepStrictEqual([cloth.stepAllowed({ tier: 'house' }, { tier: 'mill' }), cloth.stepAllowed({ tier: 'house' }, { tier: 'premium' }), cloth.stepAllowed({ tier: 'mill' }, { tier: 'premium' }), cloth.stepAllowed({ tier: 'mill' }, { tier: 'house' }), cloth.stepAllowed({}, { tier: 'premium' })], [true, false, true, false, true]);
   db.cloths.length = 0; db.kv.length = 0; delete process.env.CLOTH_MIN;
 });
 
 test('with a cloth book: real cloth is chosen, pictured and priced, and a failed choice leaves the looks standing', async () => {
   process.env.ANTHROPIC_API_KEY = 'test-key';
-  const mk = (sku, kind, colour, pattern, loose, extra) => db.cloths.push(Object.assign({ ROWID: 'c' + sku, sku, title: 'Mill Book Wool Suiting in ' + colour + ' (' + sku + ')', kind, collection: 'Mill Book', fabric: 'Wool', pattern, colour, shade: colour, weight: 260, composition: '100% Wool', loose, image: 'https://cdn.shopify.com/' + sku + '.jpg', handle: 'cloth-' + sku, rnd: Number(sku) % 1000 }, extra || {}));
-  mk('100001', 'suiting', 'Grey', 'Plain', 2000); mk('100002', 'suiting', 'Grey', 'Plain', 3000); mk('100003', 'suiting', 'Grey', 'Plain', 6000); mk('100004', 'suiting', 'Navy', 'Check', 2000);
+  const mk = (sku, kind, colour, pattern, loose, extra) => db.cloths.push(Object.assign({ ROWID: 'c' + sku, sku, title: 'Mill Book Wool Suiting in ' + colour + ' (' + sku + ')', kind, collection: 'Mill Book', fabric: 'Wool', pattern, colour, shade: colour, weight: 260, composition: '100% Wool', loose, tier: 'house', mill: 'Mill', image: 'https://cdn.shopify.com/' + sku + '.jpg', handle: 'cloth-' + sku, rnd: Number(sku) % 1000 }, extra || {}));
+  mk('100001', 'suiting', 'Grey', 'Plain', 2000); mk('100002', 'suiting', 'Grey', 'Plain', 3000); mk('100003', 'suiting', 'Grey', 'Plain', 6000, { tier: 'mill' }); mk('100004', 'suiting', 'Navy', 'Check', 2000); mk('100005', 'suiting', 'Grey', 'Plain', 9000, { tier: 'premium' });
   mk('500001', 'shirting', 'White', 'Plain', 2000, { fabric: 'Cotton' });
-  db.kv.push({ ROWID: 'k1', k: 'cloth_vocab', v: JSON.stringify({ colours: ['Grey', 'Navy', 'White'], patterns: ['Plain', 'Check'], fabrics: ['Wool', 'Cotton'], count: 5 }) });
+  db.kv.push({ ROWID: 'k1', k: 'cloth_vocab', v: JSON.stringify({ colours: ['Grey', 'Navy', 'White'], patterns: ['Plain', 'Check'], fabrics: ['Wool', 'Cotton'], count: 6, tiers: true }) });
   db.kv.push({ ROWID: 'k2', k: 'pricing', v: JSON.stringify(CFG) });
   db.kv.push({ ROWID: 'k3', k: 'cloth_live', v: '1' });
   const first = { reading: 'A man who wants a grey suit.', looks: [{ track: 'brief', title: 'Grey suit', why: 'Plain and useful.', step_ups: [], pieces: [
@@ -299,7 +304,7 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
     { piece: 'Shirt', cloth: 'white cotton', garment: 'shirt', cloth_brief: { kind: 'shirting', colours: ['White'], pattern: 'Plain', fabric: 'Cotton', weight: '' } },
     { piece: 'Oxford shoes', cloth: 'black calf', garment: 'none' }] }] };
   const second = { choices: [{ look: 0, piece: 0, sku: '100002', cloth: 'Mid-grey plain wool' }, { look: 0, piece: 1, sku: '500001', cloth: 'White cotton' }, { look: 0, piece: 2, sku: '999', cloth: 'x' }],
-    step_ups: [{ look: 0, sku: '100003', caption: 'Finer yarn; drapes more softly but creases sooner.' }, { look: 0, sku: '100001', caption: 'not a finer cloth' }] };
+    step_ups: [{ look: 0, sku: '100005', caption: 'Two ranges above a house cloth: not allowed.' }, { look: 0, sku: '100003', caption: 'Finer yarn; drapes more softly but creases sooner.' }, { look: 0, sku: '100001', caption: 'not a finer cloth' }] };
   const seen = [];
   const reply = (obj) => ({ ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: JSON.stringify(obj) }], usage: { input_tokens: 1, output_tokens: 1 } }) });
   const fetchTwo = async (url, opt) => { const body = JSON.parse(opt.body); seen.push(body); return reply(body.system.includes('choosing actual cloths') ? second : first); };
@@ -307,16 +312,18 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   await work.run(app, s.json.run_ref, fetchTwo);
   assert.ok(seen[0].system.includes('CLOTH BOOK'));
   const asked = seen[1].messages[0].content;
-  assert.ok(asked.includes('100002 | Mill Book, Wool, Plain, Grey, 260 g, 100% Wool | Rs 3000 a metre') && asked.includes('Finer cloths for this piece'));
+  assert.ok(asked.includes('100002 | [house] Mill Book, Wool, Plain, Grey, 260 g, 100% Wool | Rs 3000 a metre') && asked.includes('Finer cloths for this piece'));
   assert.ok(!asked.includes('100004'), 'a navy check does not answer a grey plain brief');
   assert.ok(asked.indexOf('100003') > asked.indexOf('Finer cloths'), 'the cloth above the lead band is offered only as a step-up');
+  assert.ok(asked.includes('100003 | [mill] ') && asked.includes('100005 | [premium] ') && asked.includes('100002 | [house] '));
   const st = await call(status, { method: 'GET', url: '/?run=' + s.json.run_ref });
   const look = st.json.looks[0];
   assert.deepStrictEqual([look.pieces[0].fabric.sku, look.pieces[0].fabric.price, look.pieces[0].fabric.url], ['100002', 10000, 'https://mohtaram.com/products/cloth-100002']);
   assert.strictEqual(look.pieces[1].fabric.price, 1100);
   assert.strictEqual(look.pieces[2].fabric, undefined);
   assert.strictEqual(look.pieces[0].cloth_brief, undefined);
-  assert.deepStrictEqual(look.step_ups.map((u) => [u.sku, u.price]), [['100003', 19000]]); // only the finer cloth counts
+  assert.deepStrictEqual(look.step_ups.map((u) => [u.sku, u.price, u.tier]), [['100003', 19000, 'mill']]); // one range up only: the premium cloth is dropped
+  assert.strictEqual(look.pieces[0].fabric.tier, 'house');
   assert.strictEqual(look.total, 11100);
   assert.ok(st.json.progress.some((p) => p.step === 'cloth'));
   assert.ok(db.runs.find((x) => x.run_ref === s.json.run_ref).tokens.startsWith('in 2, out 2'));
