@@ -25,6 +25,7 @@ async function executeZCQLQuery(q) {
   if (/status = 'queued' OR status = 'working'/.test(q)) rows = rows.filter((r) => r.status === 'queued' || r.status === 'working');
   const wa = /whatsapp = '([^']+)'/.exec(q);
   if (wa) rows = rows.filter((r) => r.whatsapp === wa[1]);
+  if (/status != 'failed'/.test(q)) rows = rows.filter((r) => r.status !== 'failed');
   return rows.map((r) => ({ [from]: r }));
 }
 const crmCalls = [];
@@ -207,4 +208,12 @@ test('with CRM connected: a lead is made, the brief is mailed, and a choice is n
   assert.ok(crmCalls[2].body.data[0].subject.includes('chose "Olive field jacket"'));
   assert.ok(/pick: choice on lead; mail sent \(crm\)/.test(saved.follow_up), saved.follow_up);
   delete app.connections;
+});
+
+test('failed runs do not count towards a number\'s three runs a day', async () => {
+  for (let i = 0; i < 4; i += 1) {
+    const r = await call(start, { method: 'POST', body: { profile: { name: 'Unlucky' }, contact: { whatsapp: '+923007778889' } } });
+    assert.strictEqual(r.code, 202, 'run ' + (i + 1) + ' is accepted');
+    db.runs.find((x) => x.run_ref === r.json.run_ref).status = 'failed';
+  }
 });

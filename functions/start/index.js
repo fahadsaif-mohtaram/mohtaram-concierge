@@ -26,14 +26,15 @@ function cleanCity(value) {
   return String(value == null ? '' : value).replace(/[^\p{L} .,'-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 60);
 }
 
-// Rows of runs made in the last 24 hours, optionally for one number. Data Store times are in the project's time zone.
+// Rows of runs made in the last 24 hours. For one number, failed runs are left out: a client is not charged a
+// consultation for a run that gave him nothing. Data Store times are in the project's time zone.
 async function recentRuns(app, phone) {
   try {
     const since = new Date(Date.now() - 24 * 3600 * 1000)
       .toLocaleString('sv-SE', { timeZone: process.env.PROJECT_TZ || 'Asia/Karachi' });
     const rows = await app.zcql().executeZCQLQuery(
       "SELECT ROWID FROM runs WHERE CREATEDTIME >= '" + since + "'" +
-      (phone ? " AND whatsapp = '" + phone + "'" : '') + ' LIMIT 0, 200');
+      (phone ? " AND whatsapp = '" + phone + "' AND status != 'failed'" : '') + ' LIMIT 0, 200');
     return Array.isArray(rows) ? rows.length : 0;
   } catch (e) {
     return 0; // if the count cannot be read, do not block a real client
