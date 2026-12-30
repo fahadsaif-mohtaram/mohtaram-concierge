@@ -56,10 +56,11 @@ async function drawWithFlora(key, cfg, prompt, idem, fetchImpl, pause, maxWait) 
 }
 
 // Draws the chosen look once. Every step is written to run_events (kind "render"), which is what the page reads.
+// Returns { text, url }: a short note for the run's record, and the picture's address when one was drawn.
 async function renderLook(app, runRef, index, fetchImpl, pause, maxWait) {
   const key = String(process.env.FLORA_API_KEY || '').trim();
   const cfg = await loadRenderSettings(app);
-  if (!key || !cfg) return '';
+  if (!key || !cfg) return { text: '' };
   const rows = await app.zcql().executeZCQLQuery(
     "SELECT kind, detail, CREATEDTIME FROM run_events WHERE run_ref = '" + runRef + "' ORDER BY CREATEDTIME ASC LIMIT 0, 200");
   const looks = [];
@@ -73,21 +74,26 @@ async function renderLook(app, runRef, index, fetchImpl, pause, maxWait) {
     if (ev.kind === 'render' && v) state[v.index] = v.status;
   }
   const look = looks[index];
-  if (!look || state[index] === 'done' || state[index] === 'working') return '';
+  if (!look || state[index] === 'done' || state[index] === 'working') return { text: '' };
   const used = Object.keys(state).filter((k) => state[k] === 'done' || state[k] === 'working').length;
-  if (used >= (Number(cfg.max_per_run) || 1)) return 'render: limit for this run reached';
+  if (used >= (Number(cfg.max_per_run) || 1)) return { text: 'render: limit for this run reached' };
   const events = app.datastore().table('run_events');
   const note = (status, more) => events.insertRow({ run_ref: runRef, kind: 'render', step: status, detail: JSON.stringify(Object.assign({ index, status }, more || {})) });
   await note('working');
   try {
     const done = await drawWithFlora(key, cfg, renderPrompt(look), runRef + '-' + index, fetchImpl, pause, maxWait);
     await note('done', { url: done.url });
-    return 'render drawn' + (done.cost ? ' ($' + done.cost.toFixed(2) + ')' : '');
+    return { text: 'render drawn' + (done.cost ? ' ($' + done.cost.toFixed(2) + ')' : ''), url: done.url };
   } catch (e) {
     const why = String((e && e.message) || e).slice(0, 120);
     await note('failed', { why });
-    return 'render failed: ' + why;
+    return { text: 'render failed: ' + why };
   }
 }
 
-module.exports = { renderLook, renderPrompt, loadRenderSettings };
+// A lighter copy of the picture for a link or an email. FLORA's own address takes a size and a format; any other address is used as it is.
+function pictureCopy(url, width) {
+  return /^https:\/\/media\.flora\.ai\//.test(url) && !url.includes('?') ? url + '?tr=w-' + width + ',f-jpg' : url;
+}
+
+module.exports = { renderLook, renderPrompt, loadRenderSettings, pictureCopy };

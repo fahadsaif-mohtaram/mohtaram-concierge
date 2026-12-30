@@ -242,11 +242,19 @@ test('with CRM connected: a lead is made, the brief is mailed, and a choice is n
   assert.ok(gen.body.prompt.includes('He now wears') && !gen.body.prompt.includes('undefined') && gen.body.prompt.includes('no logos'));
   assert.strictEqual(flora.length, 3); // one start, two polls
   assert.deepStrictEqual((await call(status, { method: 'GET', url: '/?run=' + ref })).json.renders, { 1: { status: 'done', url: 'https://media.flora.ai/x.png' } });
-  assert.ok(saved.follow_up.endsWith('render drawn ($0.18)'), saved.follow_up);
+  assert.ok(saved.follow_up.endsWith('render drawn ($0.18); picture on lead; picture mail sent (crm)'), saved.follow_up);
+  // the picture goes to the lead and to the inbox too, for a client who has closed the page
+  const picLead = crmCalls.filter((c) => c.body && c.body.data && c.body.data[0].Design_Details).at(-1);
+  assert.ok(picLead.body.data[0].Design_Details.endsWith('Picture of the chosen look (a rendered visualisation): https://media.flora.ai/x.png?tr=w-1600,f-jpg'), picLead.body.data[0].Design_Details);
+  assert.deepStrictEqual(picLead.body.trigger, []);
+  const picMail = crmCalls.at(-1);
+  assert.ok(picMail.url.endsWith('/Leads/777/actions/send_mail') && picMail.body.data[0].subject.includes('the picture of Ali Raza Khan\'s look "Olive field jacket"'), picMail.body.data[0].subject);
+  assert.ok(picMail.body.data[0].content.includes('<img src="https://media.flora.ai/x.png?tr=w-900,f-jpg"') && picMail.body.data[0].content.includes('href="https://media.flora.ai/x.png?tr=w-1600,f-jpg"') && picMail.body.data[0].content.includes('wa.me/923215556667'));
   await work.runPick(app, ref, fetchFlora, 0); // the same look again is not drawn twice
   await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=0' });
   await work.runPick(app, ref, fetchFlora, 0); // another look in the same run: the limit of one picture holds
   assert.strictEqual(flora.length, 3);
+  assert.strictEqual(crmCalls.filter((c) => c.url.endsWith('/send_mail') && c.body.data[0].subject.includes('the picture of')).length, 1); // and its picture is mailed once
   db.kv.find((r) => r.k === 'render').v = JSON.stringify({ workspace_id: 'ws_1', project_id: 'prj_1', model: 'm1', max_per_run: 2 });
   refuse = true;
   await work.runPick(app, ref, fetchFlora, 0); // FLORA says no: recorded, and the client's page is told

@@ -6,7 +6,7 @@
 const catalyst = require('zcatalyst-sdk-node');
 const { PLAYBOOK, userMessage, playbookWithBook, CHOOSER } = require('./prompt');
 const { loadPricing, stepAllowed, syncCloth, loadVocab, candidates, clothLine, clothCard } = require('./cloth');
-const { renderLook, renderPrompt, loadRenderSettings } = require('./render');
+const { renderLook, renderPrompt, loadRenderSettings, pictureCopy } = require('./render');
 const EDGE = ' (at a rounding edge: Zoho may say one step less)';
 const RANGE = (t) => ({ house: ' [house cloth]', mill: ' [mill cloth]', premium: ' [premium mill]' }[t] || '');
 
@@ -398,9 +398,32 @@ async function runPick(app, runRef, fetchImpl, pause, maxWait) {
   const follow = () => ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245);
   await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() });
   // Last, because it takes a minute or two: the picture of the look he chose.
-  let drawn = '';
-  try { drawn = await renderLook(app, runRef, Number(bits[0]), fetchImpl, pause, maxWait); } catch (e) { drawn = 'render failed: ' + String((e && e.message) || e).slice(0, 80); }
-  if (drawn) { notes.push(drawn); await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() }); }
+  let drawn = { text: '' };
+  try { drawn = await renderLook(app, runRef, Number(bits[0]), fetchImpl, pause, maxWait); } catch (e) { drawn = { text: 'render failed: ' + String((e && e.message) || e).slice(0, 80) }; }
+  if (drawn.text) { notes.push(drawn.text); await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() }); }
+  // The picture also goes to the lead and to the atelier's inbox, so it can be sent on to a client who has closed the page.
+  if (drawn.url) {
+    const full = pictureCopy(drawn.url, 1600);
+    if (headers && row.lead_id) {
+      try {
+        const got = await crm(fetchImpl, headers, 'GET', '/Leads/' + row.lead_id + '?fields=Design_Details');
+        const old = (got && got.data && got.data[0] && got.data[0].Design_Details) || '';
+        await crm(fetchImpl, headers, 'PUT', '/Leads/' + row.lead_id, { data: [{
+          Design_Details: ((old ? old + '\n' : '') + 'Picture of the chosen look (a rendered visualisation): ' + full).slice(-2000)
+        }], trigger: [] });
+        notes.push('picture on lead');
+      } catch (e) { notes.push('picture not on lead: ' + String((e && e.message) || e).slice(0, 60)); }
+    }
+    const pic = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p>The look <b>' + esc(row.client_name || 'a client') +
+      '</b> chose in the Concierge stylist, drawn: <b>' + esc(title) + '</b>.</p><p><a href="' + esc(full) + '"><img src="' + esc(pictureCopy(drawn.url, 900)) +
+      '" width="420" alt="The look, drawn" style="max-width:100%;height:auto;border:0"></a></p><p><a href="' + esc(full) + '">Open the picture</a>' +
+      (wa ? ' &nbsp;·&nbsp; <a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' : '') +
+      (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' +
+      '<p>To send it to the client: open the picture, save it, and attach it in the chat. It is a rendered visualisation of the look, not a photograph; the client saw the same picture on the page if the page was still open.</p>' +
+      '<p style="color:#777;font-size:12px">' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + ' · Run ' + esc(runRef) + '. The picture\'s link is also on the lead, under Design Details.</p></div>';
+    notes.push('picture ' + await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: the picture of ' + (row.client_name || 'a client') + '\'s look "' + title + '"', pic));
+    await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() });
+  }
 }
 
 async function run(app, runRef, fetchImpl, wait) {
