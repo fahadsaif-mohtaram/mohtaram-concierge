@@ -23,21 +23,27 @@ async function loadPricing(app) {
     return v && v.garments && v.margin ? v : null;
   } catch (e) { return null; }
 }
-// The shop shows the loose price. Landed is worked back by finding the whole list price that gives exactly that loose
-// price (a plain division would be a few rupees out, enough to tip a garment over a rounding step).
-function landedFromLoose(loose, cfg) {
+// The shop shows the loose price, which is rounded, so one loose price can come from two neighbouring list prices.
+// listPrices gives every whole list price that produces exactly this loose price.
+function listPrices(loose, cfg) {
   const L = Math.round(Number(loose) || 0);
-  if (L <= 0 || !cfg || !cfg.cost_per_unit || !cfg.loose_multiple) return 0;
+  if (L <= 0 || !cfg || !cfg.cost_per_unit || !cfg.loose_multiple) return [];
   const per = cfg.cost_per_unit * cfg.loose_multiple;
   const step = cfg.loose_round || 1;
   const est = L / per;
   const fits = [];
-  for (let h = Math.floor(est) - 3; h <= Math.ceil(est) + 3; h += 1) {
+  const span = Math.ceil(step / per) + 1;
+  for (let h = Math.floor(est) - span; h <= Math.ceil(est) + span; h += 1) {
     if (h > 0 && Math.floor((h * per) / step + 0.5) * step === L) fits.push(h);
   }
-  if (!fits.length) return Math.round(L / cfg.loose_multiple);
-  const best = fits.find((h) => h % 10 === 0) || fits.find((h) => h % 5 === 0) || fits.sort((a, b) => Math.abs(a - est) - Math.abs(b - est))[0];
-  return Math.round(best * cfg.cost_per_unit);
+  return fits.length ? fits : [L / per];
+}
+// Landed cost a metre for the list price nearest the loose price (used for sorting and tests, not for a client price).
+function landedFromLoose(loose, cfg) {
+  const fits = listPrices(loose, cfg);
+  if (!fits.length) return 0;
+  const est = Math.round(Number(loose)) / (cfg.cost_per_unit * cfg.loose_multiple);
+  return Math.round(fits.slice().sort((a, b) => Math.abs(a - est) - Math.abs(b - est))[0] * cfg.cost_per_unit);
 }
 function marginFor(cloth, cfg) {
   for (const o of (cfg.margin.overrides || [])) {
@@ -45,14 +51,23 @@ function marginFor(cloth, cfg) {
   }
   return Number(cfg.margin[cloth.kind] || cfg.margin.default);
 }
-// Price of one garment in one cloth, or 0 when there is no rule for that garment.
-function garmentPrice(garment, cloth, cfg) {
+// Every price one garment in one cloth could have (one per possible list price), lowest first. Empty: no rule.
+function garmentPrices(garment, cloth, cfg) {
   const g = cfg && cfg.garments && cfg.garments[garment];
-  const landed = landedFromLoose(cloth && cloth.loose, cfg);
-  if (!g || !landed) return 0;
-  const raw = landed * marginFor(cloth, cfg) * Number(g[0]) + Number(g[1]);
+  if (!g) return [];
   const round = (cfg.round && (garment === 'shirt' && cloth.kind === 'shirting' ? cfg.round.shirt_in_shirting : cfg.round.default)) || 1;
-  return Math.ceil(raw / round - 1e-9) * round;
+  const m = marginFor(cloth, cfg);
+  return listPrices(cloth && cloth.loose, cfg).map((h) => Math.ceil((h * cfg.cost_per_unit * m * Number(g[0]) + Number(g[1])) / round - 1e-9) * round).sort((a, b) => a - b);
+}
+// Price of one garment in one cloth, or 0 when there is no rule for that garment. Where the possible list prices give
+// two different garment prices (a rounding edge), the higher is shown, so a client is never quoted under the house price.
+function garmentPrice(garment, cloth, cfg) {
+  const all = garmentPrices(garment, cloth, cfg);
+  return all.length ? all[all.length - 1] : 0;
+}
+function priceEdge(garment, cloth, cfg) {
+  const all = garmentPrices(garment, cloth, cfg);
+  return all.length > 1 && all[0] !== all[all.length - 1];
 }
 
 // ---------- reading one product of the shop into one row of the cloth book ----------
@@ -183,11 +198,13 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
 const clothLine = (c) => c.sku + ' | ' + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
 function clothCard(c, garment, cfg) {
-  return {
+  const card = {
     sku: c.sku, name: String(c.title || '').replace(/\s*\(\d+\)\s*$/, ''), image: c.image, url: 'https://mohtaram.com/products/' + c.handle,
     detail: [c.pattern, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', '),
     price: garmentPrice(garment, c, cfg)
   };
+  if (priceEdge(garment, c, cfg)) card.edge = true; // for the atelier's eyes: the true price may be one rounding step lower
+  return card;
 }
 
-module.exports = { loadPricing, landedFromLoose, garmentPrice, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard };
+module.exports = { loadPricing, landedFromLoose, garmentPrice, priceEdge, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard };

@@ -235,7 +235,7 @@ test('failed runs do not count towards a number\'s three runs a day', async () =
 // The real pricing numbers live in a private settings row, not in this repository. These are invented for the tests.
 const cloth = require('../functions/work/cloth.js');
 const prompt = require('../functions/work/prompt.js');
-const CFG = { cost_per_unit: 10, loose_multiple: 2, loose_round: 100, margin: { default: 2, shirting: 1, overrides: [{ match: 'special', margin: 1 }] },
+const CFG = { cost_per_unit: 10, loose_multiple: 2, loose_round: 20, margin: { default: 2, shirting: 1, overrides: [{ match: 'special', margin: 1 }] },
   garments: { suit2: [3, 1000], shirt: [1, 100] }, round: { default: 1000, shirt_in_shirting: 100 }, lead_landed: 1500 };
 
 test('prices follow the settings row, and nothing is priced without it', () => {
@@ -247,6 +247,11 @@ test('prices follow the settings row, and nothing is priced without it', () => {
   assert.strictEqual(cloth.garmentPrice('shirt', { kind: 'shirting', collection: 'x', loose: 2000 }, CFG), 1100);
   assert.strictEqual(cloth.garmentPrice('waistcoat', suiting, CFG), 0); // no rule for this garment
   assert.strictEqual(cloth.garmentPrice('suit2', suiting, null), 0);
+  // a loose price can come from more than one list price; where the suits then differ, the higher is shown and flagged
+  assert.strictEqual(cloth.priceEdge('suit2', suiting, CFG), false);
+  const wide = Object.assign({}, CFG, { loose_round: 1000 });
+  assert.strictEqual(cloth.priceEdge('suit2', { kind: 'suiting', collection: 'x', loose: 3000 }, wide), true);
+  assert.strictEqual(cloth.garmentPrice('suit2', { kind: 'suiting', collection: 'x', loose: 3000 }, wide), 12000); // list prices 125 to 174 fit; the top one prices the suit
 });
 
 test('a shop product becomes a row of the cloth book', () => {

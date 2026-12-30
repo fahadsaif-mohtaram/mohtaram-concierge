@@ -6,6 +6,7 @@
 const catalyst = require('zcatalyst-sdk-node');
 const { PLAYBOOK, userMessage, playbookWithBook, CHOOSER } = require('./prompt');
 const { loadPricing, syncCloth, loadVocab, candidates, clothLine, clothCard } = require('./cloth');
+const EDGE = ' (at a rounding edge: Zoho may say one step less)';
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -164,7 +165,7 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
       if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku)) {
         const card = clothCard(c, main.garment, cfg);
-        ups.push({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price });
+        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price }, card.edge ? { edge: true } : {}));
       }
     }
     l.step_ups = ups;
@@ -207,9 +208,9 @@ function briefText(row, profile, answer, runRef) {
   out.push('', 'Looks shown:');
   (answer.looks || []).slice(0, 4).forEach((l, i) => {
     out.push((i + 1) + '. ' + (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + l.differs_by : '') + ')' + (l.why ? ': ' + l.why : ''));
-    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
+    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
     if (l.total) out.push('   priced pieces come to ' + rupees(l.total));
-    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')));
+    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')));
   });
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   if (q.length) { out.push('', 'Where the stylist was least sure:'); q.forEach((x) => out.push('- ' + x)); }
@@ -221,8 +222,8 @@ function briefHtml(row, profile, answer, runRef, leadId) {
   const rows = cardLines(row, profile).map(([k, v]) => '<tr><td style="padding:2px 14px 2px 0;color:#777;vertical-align:top;white-space:nowrap">' + esc(k) + '</td><td style="padding:2px 0">' + esc(v) + '</td></tr>').join('');
   const looks = (answer.looks || []).slice(0, 4).map((l, i) =>
     '<p style="margin:14px 0 4px"><b>' + (i + 1) + '. ' + esc(l.title) + '</b> <span style="color:#777">(' + esc(TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + esc(l.differs_by) : '') + ')</span><br>' + esc(l.why) + '</p><ul style="margin:0 0 0 18px;padding:0">' +
-    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
-    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
+    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
+    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
     (l.total ? '<p style="margin:4px 0 0;color:#555">Priced pieces come to ' + rupees(l.total) + (l.unpriced ? '; ' + l.unpriced + ' more priced at the consultation' : '') + '.</p>' : '')).join('');
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   return '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px">' +

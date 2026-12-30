@@ -142,21 +142,27 @@ async function loadPricing(app) {
     return v && v.garments && v.margin ? v : null;
   } catch (e) { return null; }
 }
-// The shop shows the loose price. Landed is worked back by finding the whole list price that gives exactly that loose
-// price (a plain division would be a few rupees out, enough to tip a garment over a rounding step).
-function landedFromLoose(loose, cfg) {
+// The shop shows the loose price, which is rounded, so one loose price can come from two neighbouring list prices.
+// listPrices gives every whole list price that produces exactly this loose price.
+function listPrices(loose, cfg) {
   const L = Math.round(Number(loose) || 0);
-  if (L <= 0 || !cfg || !cfg.cost_per_unit || !cfg.loose_multiple) return 0;
+  if (L <= 0 || !cfg || !cfg.cost_per_unit || !cfg.loose_multiple) return [];
   const per = cfg.cost_per_unit * cfg.loose_multiple;
   const step = cfg.loose_round || 1;
   const est = L / per;
   const fits = [];
-  for (let h = Math.floor(est) - 3; h <= Math.ceil(est) + 3; h += 1) {
+  const span = Math.ceil(step / per) + 1;
+  for (let h = Math.floor(est) - span; h <= Math.ceil(est) + span; h += 1) {
     if (h > 0 && Math.floor((h * per) / step + 0.5) * step === L) fits.push(h);
   }
-  if (!fits.length) return Math.round(L / cfg.loose_multiple);
-  const best = fits.find((h) => h % 10 === 0) || fits.find((h) => h % 5 === 0) || fits.sort((a, b) => Math.abs(a - est) - Math.abs(b - est))[0];
-  return Math.round(best * cfg.cost_per_unit);
+  return fits.length ? fits : [L / per];
+}
+// Landed cost a metre for the list price nearest the loose price (used for sorting and tests, not for a client price).
+function landedFromLoose(loose, cfg) {
+  const fits = listPrices(loose, cfg);
+  if (!fits.length) return 0;
+  const est = Math.round(Number(loose)) / (cfg.cost_per_unit * cfg.loose_multiple);
+  return Math.round(fits.slice().sort((a, b) => Math.abs(a - est) - Math.abs(b - est))[0] * cfg.cost_per_unit);
 }
 function marginFor(cloth, cfg) {
   for (const o of (cfg.margin.overrides || [])) {
@@ -164,14 +170,23 @@ function marginFor(cloth, cfg) {
   }
   return Number(cfg.margin[cloth.kind] || cfg.margin.default);
 }
-// Price of one garment in one cloth, or 0 when there is no rule for that garment.
-function garmentPrice(garment, cloth, cfg) {
+// Every price one garment in one cloth could have (one per possible list price), lowest first. Empty: no rule.
+function garmentPrices(garment, cloth, cfg) {
   const g = cfg && cfg.garments && cfg.garments[garment];
-  const landed = landedFromLoose(cloth && cloth.loose, cfg);
-  if (!g || !landed) return 0;
-  const raw = landed * marginFor(cloth, cfg) * Number(g[0]) + Number(g[1]);
+  if (!g) return [];
   const round = (cfg.round && (garment === 'shirt' && cloth.kind === 'shirting' ? cfg.round.shirt_in_shirting : cfg.round.default)) || 1;
-  return Math.ceil(raw / round - 1e-9) * round;
+  const m = marginFor(cloth, cfg);
+  return listPrices(cloth && cloth.loose, cfg).map((h) => Math.ceil((h * cfg.cost_per_unit * m * Number(g[0]) + Number(g[1])) / round - 1e-9) * round).sort((a, b) => a - b);
+}
+// Price of one garment in one cloth, or 0 when there is no rule for that garment. Where the possible list prices give
+// two different garment prices (a rounding edge), the higher is shown, so a client is never quoted under the house price.
+function garmentPrice(garment, cloth, cfg) {
+  const all = garmentPrices(garment, cloth, cfg);
+  return all.length ? all[all.length - 1] : 0;
+}
+function priceEdge(garment, cloth, cfg) {
+  const all = garmentPrices(garment, cloth, cfg);
+  return all.length > 1 && all[0] !== all[all.length - 1];
 }
 
 // ---------- reading one product of the shop into one row of the cloth book ----------
@@ -302,11 +317,13 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
 const clothLine = (c) => c.sku + ' | ' + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
 function clothCard(c, garment, cfg) {
-  return {
+  const card = {
     sku: c.sku, name: String(c.title || '').replace(/\s*\(\d+\)\s*$/, ''), image: c.image, url: 'https://mohtaram.com/products/' + c.handle,
     detail: [c.pattern, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', '),
     price: garmentPrice(garment, c, cfg)
   };
+  if (priceEdge(garment, c, cfg)) card.edge = true; // for the atelier's eyes: the true price may be one rounding step lower
+  return card;
 }
 
 // work: the background job (up to 15 minutes).
@@ -314,6 +331,7 @@ function clothCard(c, garment, cfg) {
 // 2. action "pick": the client chose a look; the lead and the atelier are told.
 // No cloth lookup, no prices, no renders yet.
 const catalyst = require('zcatalyst-sdk-node');
+const EDGE = ' (at a rounding edge: Zoho may say one step less)';
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 const API_URL = 'https://api.anthropic.com/v1/messages';
@@ -472,7 +490,7 @@ async function chooseCloth(app, fetchImpl, usage, vocab, profile, answer) {
       const c = Number(u.look) === li && pool && pool.finer.find((x) => x.sku === String(u.sku || ''));
       if (c && main && ups.length < 2 && !(main.fabric && main.fabric.sku === c.sku)) {
         const card = clothCard(c, main.garment, cfg);
-        ups.push({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price });
+        ups.push(Object.assign({ cloth: card.name, caption: String(u.caption || '').slice(0, 220), sku: card.sku, image: card.image, url: card.url, price: card.price }, card.edge ? { edge: true } : {}));
       }
     }
     l.step_ups = ups;
@@ -515,9 +533,9 @@ function briefText(row, profile, answer, runRef) {
   out.push('', 'Looks shown:');
   (answer.looks || []).slice(0, 4).forEach((l, i) => {
     out.push((i + 1) + '. ' + (l.title || '') + ' (' + (TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + l.differs_by : '') + ')' + (l.why ? ': ' + l.why : ''));
-    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
+    (l.pieces || []).forEach((x) => out.push('   - ' + [x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')));
     if (l.total) out.push('   priced pieces come to ' + rupees(l.total));
-    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')));
+    (l.step_ups || []).forEach((x) => out.push('   step up: ' + [(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')));
   });
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   if (q.length) { out.push('', 'Where the stylist was least sure:'); q.forEach((x) => out.push('- ' + x)); }
@@ -529,8 +547,8 @@ function briefHtml(row, profile, answer, runRef, leadId) {
   const rows = cardLines(row, profile).map(([k, v]) => '<tr><td style="padding:2px 14px 2px 0;color:#777;vertical-align:top;white-space:nowrap">' + esc(k) + '</td><td style="padding:2px 0">' + esc(v) + '</td></tr>').join('');
   const looks = (answer.looks || []).slice(0, 4).map((l, i) =>
     '<p style="margin:14px 0 4px"><b>' + (i + 1) + '. ' + esc(l.title) + '</b> <span style="color:#777">(' + esc(TRACK[l.track] || l.track || '') + (l.differs_by ? ': ' + esc(l.differs_by) : '') + ')</span><br>' + esc(l.why) + '</p><ul style="margin:0 0 0 18px;padding:0">' +
-    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
-    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
+    (l.pieces || []).map((x) => '<li>' + esc([x.piece, x.cloth, x.fabric ? x.fabric.sku + ' ' + x.fabric.name + (x.fabric.price ? ', ' + rupees(x.fabric.price) + (x.fabric.edge ? EDGE : '') : ', price at consultation') : '', x.cut].filter(Boolean).join('; ')) + '</li>').join('') +
+    (l.step_ups || []).map((x) => '<li style="color:#555">Step up: ' + esc([(x.sku ? x.sku + ' ' : '') + x.cloth + (x.price ? ', ' + rupees(x.price) + (x.edge ? EDGE : '') : ''), x.caption].filter(Boolean).join(': ')) + '</li>').join('') + '</ul>' +
     (l.total ? '<p style="margin:4px 0 0;color:#555">Priced pieces come to ' + rupees(l.total) + (l.unpriced ? '; ' + l.unpriced + ' more priced at the consultation' : '') + '.</p>' : '')).join('');
   const q = Array.isArray(answer.questions_for_fahad) ? answer.questions_for_fahad : [];
   return '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px">' +
