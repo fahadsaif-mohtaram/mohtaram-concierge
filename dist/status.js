@@ -103,17 +103,19 @@ module.exports = async (req, res) => {
     if (run.status === 'failed') out.error = 'The stylist could not finish this run.';
 
     // ?pick=<n>: the client chose look n. Save it once per change and tell the atelier in the background.
+    // &rec=1: he did not choose it himself; he asked us to recommend one and this is the look we showed.
     const pickText = url.searchParams.get('pick');
     if (pickText !== null && run.status === 'done') {
       const n = Number(pickText);
       const look = Number.isInteger(n) ? out.looks[n] : null;
       if (look) {
-        const picked = (n + '|' + String(look.track || '') + '|' + String(look.title || '')).slice(0, 240);
+        const rec = url.searchParams.get('rec') === '1';
+        const picked = (n + '|' + String(look.track || '') + (rec ? '+rec' : '') + '|' + String(look.title || '')).slice(0, 240);
         if (picked !== run.picked) {
           await app.datastore().table('runs').updateRow({ ROWID: run.ROWID, picked });
           await app.datastore().table('run_events').insertRow({
             run_ref: runRef, kind: 'pick', step: String(look.track || 'look').slice(0, 60),
-            detail: JSON.stringify({ index: n, track: look.track || '', title: look.title || '' })
+            detail: JSON.stringify({ index: n, track: look.track || '', title: look.title || '', recommended: rec })
           });
           try {
             await submitJob(app, {

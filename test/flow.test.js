@@ -251,8 +251,20 @@ test('with CRM connected: a lead is made, the brief is mailed, and a choice is n
   assert.ok(picMail.url.endsWith('/Leads/777/actions/send_mail') && picMail.body.data[0].subject.includes('the picture of Ali Raza Khan\'s look "Olive field jacket"'), picMail.body.data[0].subject);
   assert.ok(picMail.body.data[0].content.includes('<img src="https://media.flora.ai/x.png?tr=w-900,f-jpg"') && picMail.body.data[0].content.includes('href="https://media.flora.ai/x.png?tr=w-1600,f-jpg"') && picMail.body.data[0].content.includes('wa.me/923215556667'));
   await work.runPick(app, ref, fetchFlora, 0); // the same look again is not drawn twice
-  await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=0' });
+  // he lets us recommend a look instead of choosing one: recorded as that, not as his own choice
+  const jobsRec = jobs.length;
+  await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=0&rec=1' });
+  assert.ok(/^0\|[a-z]+\+rec\|/.test(saved.picked), saved.picked);
+  assert.strictEqual(jobs.length, jobsRec + 1);
   await work.runPick(app, ref, fetchFlora, 0); // another look in the same run: the limit of one picture holds
+  const recLead = crmCalls.filter((c) => c.body && c.body.data && c.body.data[0].Design_Details).at(-1).body.data[0].Design_Details;
+  assert.ok(/\nAsked us to recommend a look; we showed: .+ \(.+\), \d+ \w+ \d{4}\.$/.test(recLead) && !/\+rec/.test(recLead), recLead);
+  const recMail = crmCalls.filter((c) => c.url.endsWith('/send_mail')).at(-1).body.data[0];
+  assert.ok(recMail.subject.includes('Ali Raza Khan asked us to recommend a look: "') && recMail.content.includes('asked the Concierge stylist to recommend a look, and was shown: <b>') && !recMail.content.includes('+rec'), recMail.subject);
+  await call(status, { method: 'GET', url: '/?run=' + ref + '&pick=0' }); // then taps the same look himself: that is a choice, and is noted as one
+  assert.ok(/^0\|[a-z]+\|/.test(saved.picked) && jobs.length === jobsRec + 2, saved.picked);
+  await work.runPick(app, ref, fetchFlora, 0);
+  assert.ok(/\nChose: [^\n]+\.$/.test(crmCalls.filter((c) => c.body && c.body.data && c.body.data[0].Design_Details).at(-1).body.data[0].Design_Details));
   assert.strictEqual(flora.length, 3);
   assert.strictEqual(crmCalls.filter((c) => c.url.endsWith('/send_mail') && c.body.data[0].subject.includes('the picture of')).length, 1); // and its picture is mailed once
   db.kv.find((r) => r.k === 'render').v = JSON.stringify({ workspace_id: 'ws_1', project_id: 'prj_1', model: 'm1', max_per_run: 2 });

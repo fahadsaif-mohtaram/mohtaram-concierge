@@ -375,7 +375,10 @@ async function runPick(app, runRef, fetchImpl, pause, maxWait) {
   if (!row || !row.picked) return;
   const bits = String(row.picked).split('|');
   const title = bits.slice(2).join('|');
-  const track = TRACK[bits[1]] || bits[1] || '';
+  // "+rec" on the track: he asked us to recommend a look and this is the one we showed; he did not pick it out himself.
+  const rec = /\+rec$/.test(bits[1] || '');
+  const trackKey = String(bits[1] || '').replace(/\+rec$/, '');
+  const track = TRACK[trackKey] || trackKey || '';
   const notes = [];
   let headers = null;
   try { headers = await crmHeaders(app); } catch (e) { notes.push('crm not connected'); }
@@ -384,17 +387,17 @@ async function runPick(app, runRef, fetchImpl, pause, maxWait) {
       const got = await crm(fetchImpl, headers, 'GET', '/Leads/' + row.lead_id + '?fields=Design_Details');
       const old = (got && got.data && got.data[0] && got.data[0].Design_Details) || '';
       await crm(fetchImpl, headers, 'PUT', '/Leads/' + row.lead_id, { data: [{
-        Design_Details: ((old ? old + '\n' : '') + 'Chose: ' + title + ' (' + track + '), ' + today() + '.').slice(-2000)
+        Design_Details: ((old ? old + '\n' : '') + (rec ? 'Asked us to recommend a look; we showed: ' : 'Chose: ') + title + ' (' + track + '), ' + today() + '.').slice(-2000)
       }], trigger: [] });
       notes.push('choice on lead');
     } catch (e) { notes.push('choice not on lead: ' + String((e && e.message) || e).slice(0, 60)); }
   }
   const wa = String(row.whatsapp || '').replace(/\D/g, '');
   const html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p><b>' + esc(row.client_name || 'A client') +
-    '</b> chose a look in the Concierge stylist: <b>' + esc(title) + '</b> (' + esc(track) + ').</p><p>' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + '</p>' +
+    (rec ? '</b> asked the Concierge stylist to recommend a look, and was shown: <b>' : '</b> chose a look in the Concierge stylist: <b>') + esc(title) + '</b> (' + esc(track) + ').</p><p>' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + '</p>' +
     (wa ? '<p><a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' + (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' : '') +
     '<p style="color:#777;font-size:12px">Run ' + esc(runRef) + '. The page then offers the client a fitting or a video consultation. The full brief is in the earlier email and on the lead.</p></div>';
-  notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' chose "' + title + '"', html));
+  notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + (rec ? ' asked us to recommend a look: "' : ' chose "') + title + '"', html));
   const follow = () => ((row.follow_up ? row.follow_up + ' | ' : '') + 'pick: ' + notes.join('; ')).slice(-245);
   await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: follow() });
   // Last, because it takes a minute or two: the picture of the look he chose.
@@ -409,13 +412,13 @@ async function runPick(app, runRef, fetchImpl, pause, maxWait) {
         const got = await crm(fetchImpl, headers, 'GET', '/Leads/' + row.lead_id + '?fields=Design_Details');
         const old = (got && got.data && got.data[0] && got.data[0].Design_Details) || '';
         await crm(fetchImpl, headers, 'PUT', '/Leads/' + row.lead_id, { data: [{
-          Design_Details: ((old ? old + '\n' : '') + 'Picture of the chosen look (a rendered visualisation): ' + full).slice(-2000)
+          Design_Details: ((old ? old + '\n' : '') + 'Picture of the ' + (rec ? 'recommended' : 'chosen') + ' look (a rendered visualisation): ' + full).slice(-2000)
         }], trigger: [] });
         notes.push('picture on lead');
       } catch (e) { notes.push('picture not on lead: ' + String((e && e.message) || e).slice(0, 60)); }
     }
-    const pic = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p>The look <b>' + esc(row.client_name || 'a client') +
-      '</b> chose in the Concierge stylist, drawn: <b>' + esc(title) + '</b>.</p><p><a href="' + esc(full) + '"><img src="' + esc(pictureCopy(drawn.url, 900)) +
+    const pic = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p>' + (rec ? 'The look the Concierge stylist recommended to <b>' : 'The look <b>') + esc(row.client_name || 'a client') +
+      (rec ? '</b> at his request, drawn: <b>' : '</b> chose in the Concierge stylist, drawn: <b>') + esc(title) + '</b>.</p><p><a href="' + esc(full) + '"><img src="' + esc(pictureCopy(drawn.url, 900)) +
       '" width="420" alt="The look, drawn" style="max-width:100%;height:auto;border:0"></a></p><p><a href="' + esc(full) + '">Open the picture</a>' +
       (wa ? ' &nbsp;·&nbsp; <a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' : '') +
       (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' +
