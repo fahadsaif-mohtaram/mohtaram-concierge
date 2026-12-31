@@ -1009,6 +1009,7 @@ async function runShift(app, runRef, n, fetchImpl, pause, maxWait) {
     detail: clip(JSON.stringify(Object.assign({ n, index: me.index, dir: me.dir, from, status, t: Date.now() }, more || {}))) });
   const fail = async (why, code) => { await note('failed', { why: String(why).slice(0, 160), code: code || 'error' }); };
   const word = me.dir === 'bold' ? 'bolder' : 'more conservative';
+  const ord = Object.keys(shifts).filter((k) => Number(k) < n && shifts[k].status === 'done').length + 1; // failed ones are not counted
   await note('working');
   let look = null;
   let base = null;
@@ -1111,7 +1112,7 @@ async function runShift(app, runRef, n, fetchImpl, pause, maxWait) {
       (url ? '<p><a href="' + esc(full) + '"><img src="' + esc(pictureCopy(url, 900)) + '" width="420" alt="The look, redrawn" style="max-width:100%;height:auto;border:0"></a></p><p><a href="' + esc(full) + '">Open the picture</a>' : '<p>No picture was drawn for this version.') +
       (wa ? ' &nbsp;·&nbsp; <a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' : '') +
       (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' +
-      '<p style="color:#777;font-size:12px">' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + ' · Run ' + esc(runRef) + ' · redraw ' + n + ' of 2. A rendered visualisation, not a photograph.</p></div>';
+      '<p style="color:#777;font-size:12px">' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + ' · Run ' + esc(runRef) + ' · redraw ' + ord + ' of 2. A rendered visualisation, not a photograph.</p></div>';
     notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' asked for a ' + word + ' version: "' + look.title + '"', html));
     await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: ((row.follow_up ? row.follow_up + ' | ' : '') + 'redraw ' + n + ' ' + me.dir + ': ' + notes.join('; ')).slice(-245) });
   } catch (ignore) { /* the client has his redraw; only the note to the atelier is lost */ }

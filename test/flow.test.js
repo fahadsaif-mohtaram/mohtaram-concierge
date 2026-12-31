@@ -507,6 +507,7 @@ test('a redraw: one step bolder or quieter swaps one cloth, re-prices it, redraw
   assert.ok(asked.at(-1).messages[0].content.includes('ITS PRESENT CLOTH: 100010 | ') && asked.at(-1).messages[0].content.includes('one step QUIETER') && !asked.at(-1).messages[0].content.includes('  100011 | '));
   assert.strictEqual(flora.filter((f) => f.url.endsWith('/generate')).at(-1).body.params.image_url, 'https://media.flora.ai/p2.png');
   assert.ok(lead.includes('Asked for a more conservative version of "Grey check suit"; shown: Navy suit'));
+  assert.ok(crm.filter((c) => c.url.endsWith('/send_mail')).at(-1).body.data[0].content.includes('redraw 2 of 2'), 'the failed redraw is not counted in the note to the atelier');
   assert.strictEqual((await get('&shift=0&dir=bold')).shift_error, 'limit'); // two redraws, and no more
 
   // a redraw that never reports back is given up on after six minutes and does not count
