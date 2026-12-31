@@ -34,7 +34,11 @@ async function executeZCQLQuery(q) {
     const le = /loose <= (\d+)/.exec(q); if (le) rows = rows.filter((r) => r.loose <= Number(le[1]));
     const gt = /loose > (\d+)/.exec(q); if (gt) rows = rows.filter((r) => r.loose > Number(gt[1]));
     const cols = [...q.matchAll(/colour LIKE '\*([^*]+)\*'/g)].map((m) => m[1]); if (cols.length) rows = rows.filter((r) => cols.some((c) => r.colour.includes(c)));
-    const pat = /pattern = '([^']+)'/.exec(q); if (pat) rows = rows.filter((r) => r.pattern === pat[1]);
+    const pats = [...q.matchAll(/pattern = '([^']+)'/g)].map((m) => m[1]); if (pats.length) rows = rows.filter((r) => pats.includes(r.pattern));
+    const sku = /sku = '([^']+)'/.exec(q); if (sku) rows = rows.filter((r) => r.sku === sku[1]);
+    const ge = /loose >= (\d+)/.exec(q); if (ge) rows = rows.filter((r) => r.loose >= Number(ge[1]));
+    const wlo = /weight >= (\d+)/.exec(q); if (wlo) rows = rows.filter((r) => r.weight >= Number(wlo[1]));
+    const whi = /weight <= (\d+)/.exec(q); if (whi) rows = rows.filter((r) => r.weight <= Number(whi[1]));
     const fab = /fabric = '([^']+)'/.exec(q); if (fab) rows = rows.filter((r) => r.fabric === fab[1]);
     const tier = /tier = '(\w+)'/.exec(q); if (tier) rows = rows.filter((r) => r.tier === tier[1]);
     const lo = /rnd >= (\d+)/.exec(q); if (lo) rows = rows.filter((r) => r.rnd >= Number(lo[1]));
@@ -400,4 +404,117 @@ test('with a cloth book: real cloth is chosen, pictured and priced, and a failed
   await work.run(app, s4.json.run_ref, fetchTwo);
   assert.ok(seen.length === 2 && seen[0].system.includes('CLOTH BOOK') && seen[0].max_tokens === 8000);
   db.cloths.length = 0; db.kv.length = 0;
+});
+
+test('a redraw: one step bolder or quieter swaps one cloth, re-prices it, redraws it and tells the atelier; two per consultation', async () => {
+  process.env.ANTHROPIC_API_KEY = 'test-key';
+  process.env.FLORA_API_KEY = 'sk_live_TEST';
+  app.connections = () => ({ getConnectionCredentials: async () => ({ headers: { Authorization: 'Zoho-oauthtoken TEST' }, parameters: {} }) });
+  const mk = (sku, kind, colour, pattern, loose, extra) => db.cloths.push(Object.assign({ ROWID: 'c' + sku, sku, title: 'Mill Book Wool Suiting in ' + colour + ' ' + pattern + ' (' + sku + ')', kind, collection: 'Mill Book', fabric: 'Wool', pattern, colour, shade: colour + ' ' + pattern, weight: 260, composition: '100% Wool', loose, tier: 'house', mill: 'Mill', handle: 'cloth-' + sku, image: 'https://cdn/' + sku + '.jpg', rnd: Number(sku) % 1000 }, extra || {}));
+  mk('100002', 'suiting', 'Grey', 'Plain', 3000); mk('100010', 'suiting', 'Grey', 'Check', 2900); mk('100011', 'suiting', 'Navy', 'Stripe', 2800); mk('100012', 'suiting', 'Navy', 'Plain', 2950);
+  mk('100013', 'suiting', 'Green', 'Check', 9000); // above the lead band: never offered
+  mk('100014', 'suiting', 'Grey', 'Check', 3000, { weight: 400 }); // far heavier: offered only if the nearer weights run short
+  mk('500001', 'shirting', 'White', 'Plain', 2000, { fabric: 'Cotton' });
+  db.kv.push({ ROWID: 'k1', k: 'cloth_vocab', v: JSON.stringify({ colours: ['Grey', 'Navy', 'White', 'Green'], patterns: ['Plain', 'Check', 'Stripe'], fabrics: ['Wool', 'Cotton'], count: 7, tiers: true }) });
+  db.kv.push({ ROWID: 'k2', k: 'pricing', v: JSON.stringify(CFG) }, { ROWID: 'k3', k: 'cloth_live', v: '1' });
+  db.kv.push({ ROWID: 'k4', k: 'render', v: JSON.stringify({ workspace_id: 'ws_1', project_id: 'prj_1', model: 'm1', params: { resolution: '2K' }, reference: 'https://cdn/ref.jpg', max_per_run: 1 }) });
+  const first = { reading: 'A man who wants a grey suit.', looks: [{ track: 'eye', title: 'Grey suit', why: 'Plain and useful.', step_ups: [], pieces: [
+    { piece: 'Two-piece suit', cloth: 'mid-grey plain wool', cut: 'two-button', garment: 'suit2', cloth_brief: { kind: 'suiting', colours: ['Grey'], pattern: 'Plain', fabric: 'Wool', weight: 'mid' } },
+    { piece: 'Shirt', cloth: 'white cotton', garment: 'shirt', cloth_brief: { kind: 'shirting', colours: ['White'], pattern: 'Plain', fabric: 'Cotton', weight: '' } },
+    { piece: 'Oxford shoes', cloth: 'black calf', garment: 'none' }] }] };
+  const second = { choices: [{ look: 0, piece: 0, sku: '100002', cloth: 'Mid-grey plain wool' }, { look: 0, piece: 1, sku: '500001', cloth: 'White cotton' }], step_ups: [] };
+  let shiftAnswer = { sku: '100010', cloth: 'Mid-grey glen check wool', title: 'Grey check suit', why: 'You keep the grey and gain a pattern.', changed: 'The plain grey gives way to a check.' };
+  const asked = []; const flora = []; const crm = []; let lead = 'Concierge stylist, earlier.'; let pic = 0;
+  const fetchAll = async (url, opt) => {
+    if (url.startsWith('https://api.anthropic.com')) {
+      const body = JSON.parse(opt.body); asked.push(body);
+      const obj = body.system.includes('one step QUIETER or one step BOLDER') ? shiftAnswer : (body.system.includes('choosing actual cloths') ? second : first);
+      return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: JSON.stringify(obj) }], usage: { input_tokens: 1, output_tokens: 1 } }) };
+    }
+    if (url.startsWith('https://app.flora.ai/')) {
+      flora.push({ url, body: opt.body ? JSON.parse(opt.body) : null, idem: opt.headers['Idempotency-Key'] });
+      if (url.endsWith('/generate')) { pic += 1; return { ok: true, status: 201, json: async () => ({ run_id: 'run_' + pic, poll_url: 'https://app.flora.ai/api/v1/runs/run_' + pic, charged_cost: 0.18 }) }; }
+      return { ok: true, status: 200, json: async () => ({ status: 'completed', outputs: [{ url: 'https://media.flora.ai/p' + pic + '.png' }] }) };
+    }
+    const body = opt.body ? JSON.parse(opt.body) : null;
+    crm.push({ method: opt.method, url, body });
+    const reply = (status, data) => ({ ok: status < 400, status, text: async () => (data ? JSON.stringify(data) : '') });
+    if (opt.method === 'GET' && url.includes('/Leads/search')) return reply(204, null);
+    if (opt.method === 'POST' && url.endsWith('/Leads')) return reply(201, { data: [{ status: 'success', details: { id: '888' } }] });
+    if (opt.method === 'GET' && url.includes('/Leads/888')) return reply(200, { data: [{ id: '888', Design_Details: lead }] });
+    if (opt.method === 'PUT' && body.data[0].Design_Details) lead = body.data[0].Design_Details;
+    return reply(200, { data: [{ status: 'success', details: {} }] });
+  };
+  const s = await call(start, { method: 'POST', body: { profile: { name: 'Bilal Shah' }, contact: { whatsapp: '0333 1112223', city: 'Lahore' } } });
+  const ref = s.json.run_ref;
+  const get = async (q) => (await call(status, { method: 'GET', url: '/?run=' + ref + (q || '') })).json;
+  await work.run(app, ref, fetchAll);
+  assert.deepStrictEqual((await get()).shifts, { max: 2, left: 2, list: [] });
+  await get('&pick=0');
+  await work.runPick(app, ref, fetchAll, 0);
+  assert.strictEqual((await get()).renders[0].url, 'https://media.flora.ai/p1.png');
+
+  // what cannot be asked for
+  assert.strictEqual((await get('&shift=0&dir=louder')).shift_error, 'bad');
+  assert.strictEqual((await get('&shift=5&dir=bold')).shift_error, 'bad');
+  assert.strictEqual((await get('&shift=0&dir=bold&from=3')).shift_error, 'bad');
+  assert.strictEqual(db.run_events.filter((e) => e.run_ref === ref && e.kind === 'shift').length, 0);
+
+  // one step bolder, from the look as first shown
+  const jobsBefore = jobs.length;
+  const a1 = await get('&shift=0&dir=bold');
+  assert.deepStrictEqual([a1.shift, a1.shifts.left, a1.shifts.list.map((x) => x.status).join()], [1, 1, 'queued']);
+  assert.deepStrictEqual(jobs.at(-1).params, { run_ref: ref, action: 'shift', n: '1' });
+  assert.strictEqual((await get('&shift=0&dir=quiet')).shift_error, 'busy'); // one at a time
+  assert.strictEqual(jobs.length, jobsBefore + 1);
+  await work.runShift(app, ref, 1, fetchAll, 0);
+  const said = asked.at(-1).messages[0].content;
+  assert.ok(said.includes('PIECE TO CHANGE: Two-piece suit') && said.includes('ITS PRESENT CLOTH: 100002 | [house] ') && said.includes('one step BOLDER'), said);
+  assert.ok(said.includes('  100010 | ') && said.includes('  100011 | '), 'a check and a stripe are bolder than a plain');
+  assert.ok(!said.includes('  100012 | ') && !said.includes('  100013 | ') && !said.includes('  100002 | '), 'not another plain, not above the band, not the same cloth');
+  assert.ok(said.indexOf('  100014 | ') > said.indexOf('  100010 | ') && said.indexOf('  100014 | ') > said.indexOf('  100011 | '), 'a far heavier cloth comes only after the nearer weights, when they run short');
+  const b1 = await get();
+  const v1 = b1.shifts.list[0];
+  assert.deepStrictEqual([v1.n, v1.index, v1.dir, v1.from, v1.status, v1.url], [1, 0, 'bold', 0, 'done', 'https://media.flora.ai/p2.png']);
+  assert.deepStrictEqual([v1.look.title, v1.look.why, v1.look.pieces[0].cloth, v1.look.pieces[0].fabric.sku, v1.look.pieces[0].fabric.url, v1.look.pieces[1].fabric.sku, v1.look.step_ups.length, v1.look.shift.changed],
+    ['Grey check suit', 'You keep the grey and gain a pattern.', 'Mid-grey glen check wool', '100010', 'https://mohtaram.com/products/cloth-100010', '500001', 0, 'The plain grey gives way to a check.']);
+  assert.ok(v1.look.pieces[0].fabric.price > 0 && v1.look.total === v1.look.pieces[0].fabric.price + v1.look.pieces[1].fabric.price);
+  assert.strictEqual(b1.looks[0].pieces[0].fabric.sku, '100002'); // the look as first shown is untouched
+  const redraw = flora.filter((f) => f.url.endsWith('/generate')).at(-1);
+  assert.deepStrictEqual([redraw.body.params.image_url, redraw.idem], ['https://media.flora.ai/p1.png', ref + '-s1']); // drawn from his first picture
+  assert.ok(redraw.body.prompt.includes('Change only the cloth of the Two-piece suit: it is now Mid-grey glen check wool') && redraw.body.prompt.includes('no logos'));
+  assert.ok(lead.endsWith('Asked for a bolder version of "Grey suit"; shown: Grey check suit (Two-piece suit in Mid-grey glen check wool, cloth 100010, Rs ' + v1.look.pieces[0].fabric.price.toLocaleString('en-US') + '), ' +
+    new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Karachi' }) + '. Picture: https://media.flora.ai/p2.png?tr=w-1600,f-jpg'), lead);
+  const mail = crm.filter((c) => c.url.endsWith('/send_mail')).at(-1).body.data[0];
+  assert.ok(mail.subject === 'Concierge stylist: Bilal Shah asked for a bolder version: "Grey check suit"' && mail.content.includes('The plain grey gives way to a check.') && mail.content.includes('p2.png?tr=w-900,f-jpg') && mail.content.includes('redraw 1 of 2'), mail.subject);
+  assert.ok(/redraw 1 bold: cloth 100002 to 100010 .*drawn \(\$0\.18\); on lead; mail sent \(crm\)$/.test(db.runs.find((x) => x.run_ref === ref).follow_up));
+  await work.runShift(app, ref, 1, fetchAll, 0); // the same job again does nothing
+  assert.strictEqual(flora.filter((f) => f.url.endsWith('/generate')).length, 2);
+
+  // the book has nothing in that direction: said so, and it does not count
+  shiftAnswer = { sku: '', cloth: '', title: '', why: '', changed: '' };
+  assert.strictEqual((await get('&shift=0&dir=bold&from=1')).shift, 2);
+  await work.runShift(app, ref, 2, fetchAll, 0);
+  const c2 = await get();
+  assert.deepStrictEqual([c2.shifts.list[1].status, c2.shifts.list[1].code, c2.shifts.list[1].look, c2.shifts.left], ['failed', 'none', undefined, 1]);
+
+  // one step quieter, from the bolder version: back to a plain, drawn from the bolder picture
+  shiftAnswer = { sku: '100012', cloth: 'Navy plain wool', title: 'Navy suit', why: 'You go darker and plainer.', changed: 'The check gives way to a plain navy.' };
+  assert.strictEqual((await get('&shift=0&dir=quiet&from=1')).shift, 3);
+  await work.runShift(app, ref, 3, fetchAll, 0);
+  const d3 = await get();
+  assert.deepStrictEqual([d3.shifts.list[2].status, d3.shifts.list[2].from, d3.shifts.list[2].look.pieces[0].fabric.sku, d3.shifts.left], ['done', 1, '100012', 0]);
+  assert.ok(asked.at(-1).messages[0].content.includes('ITS PRESENT CLOTH: 100010 | ') && asked.at(-1).messages[0].content.includes('one step QUIETER') && !asked.at(-1).messages[0].content.includes('  100011 | '));
+  assert.strictEqual(flora.filter((f) => f.url.endsWith('/generate')).at(-1).body.params.image_url, 'https://media.flora.ai/p2.png');
+  assert.ok(lead.includes('Asked for a more conservative version of "Grey check suit"; shown: Navy suit'));
+  assert.strictEqual((await get('&shift=0&dir=bold')).shift_error, 'limit'); // two redraws, and no more
+
+  // a redraw that never reports back is given up on after six minutes and does not count
+  const dead = db.run_events.filter((e) => e.run_ref === ref && e.kind === 'shift').at(-1);
+  const was = dead.detail;
+  dead.detail = JSON.stringify(Object.assign(JSON.parse(was), { status: 'working', look: undefined, url: undefined, t: Date.now() - 7 * 60 * 1000 }));
+  const e4 = await get();
+  assert.deepStrictEqual([e4.shifts.list[2].status, e4.shifts.left], ['failed', 1]);
+  dead.detail = was;
+  db.cloths.length = 0; db.kv.length = 0; delete process.env.FLORA_API_KEY;
 });

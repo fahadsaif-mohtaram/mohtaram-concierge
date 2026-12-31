@@ -234,6 +234,65 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   return Array.from(seen.values()).map((c) => Object.assign(c, { loose: Number(c.loose) || 0, weight: Number(c.weight) || 0 }));
 }
 
+// ---------- a quieter or a bolder cloth for a piece already chosen ----------
+// How loud a pattern reads, from none to most. A pattern word not listed here counts as 1.
+const LADDER = { Plain: 0, Textured: 1, Herringbone: 1, Stripe: 2, Check: 2, Houndstooth: 2, 'Jacquard & Dobby': 2, Print: 3 };
+const SOBER = ['Navy', 'Grey', 'Black', 'Blue', 'Brown'];
+const num = (c) => Object.assign(c, { loose: Number(c.loose) || 0, weight: Number(c.weight) || 0 });
+
+async function clothBySku(app, sku, vocab) {
+  const s = safe(sku);
+  if (!s) return null;
+  try {
+    const got = await app.zcql().executeZCQLQuery('SELECT ' + COLS + (vocab && vocab.tiers ? ', tier' : '') + " FROM cloths WHERE sku = '" + s + "'");
+    const c = got && got[0] && got[0].cloths;
+    return c ? num(c) : null;
+  } catch (e) { return null; }
+}
+
+// Cloths one could step to from `cur` in direction dir ('quiet' or 'bold'): the same kind of cloth, the same price band,
+// a quieter or a louder kind of pattern. Quieter keeps to his own colours and the sober ones; bolder is half in his own colours, half in any.
+async function shiftPool(app, cur, dir, vocab, leadLoose, want) {
+  const level = LADDER[cur.pattern] === undefined ? 1 : LADDER[cur.pattern];
+  const rank = (p) => (LADDER[p] === undefined ? 1 : LADDER[p]);
+  const patterns = vocab.patterns.filter((p) => (dir === 'bold' ? (level >= 2 ? rank(p) >= 2 : rank(p) > level) : (level === 0 ? rank(p) === 0 : rank(p) < level)));
+  if (!patterns.length) return [];
+  const lead = Math.round(Number(leadLoose) || 0);
+  let price;
+  if (cur.kind === 'shirting') price = 'loose > 0' + (vocab.tiers && cur.tier ? " AND tier = '" + safe(cur.tier) + "'" : '');
+  else if (lead && cur.loose <= lead) price = 'loose > 0 AND loose <= ' + lead;
+  else price = 'loose >= ' + Math.round(cur.loose * 0.7) + ' AND loose <= ' + Math.round(cur.loose * 1.3);
+  const base = ["kind = '" + safe(cur.kind) + "'", price, '(' + patterns.map((p) => "pattern = '" + safe(p) + "'").join(' OR ') + ')'];
+  const own = String(cur.colour || '').split(/\s*,\s*/).map(safe).filter((c) => vocab.colours.includes(c));
+  const sets = dir === 'bold' ? [own, []] : [Array.from(new Set(own.concat(SOBER.filter((c) => vocab.colours.includes(c)))))];
+  const near = cur.weight ? 'weight >= ' + (cur.weight - 60) + ' AND weight <= ' + (cur.weight + 60) : '';
+  const cols = COLS + (vocab.tiers ? ', tier' : '');
+  const seen = new Map();
+  for (const w of (near ? [near, ''] : [''])) {
+    for (const set of sets) {
+      const where = base.slice();
+      if (set.length) where.push('(' + set.map((c) => "colour LIKE '*" + c + "*'").join(' OR ') + ')');
+      if (w) where.push(w);
+      const share = Math.ceil(want / sets.length);
+      const pivot = Math.floor(Math.random() * 1000);
+      let took = 0;
+      for (const side of ['rnd >= ' + pivot, 'rnd < ' + pivot]) {
+        if (took >= share) break;
+        let got = [];
+        try {
+          got = await app.zcql().executeZCQLQuery('SELECT ' + cols + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + share);
+        } catch (e) { got = []; }
+        for (const g of (Array.isArray(got) ? got : [])) {
+          if (!g.cloths || took >= share || String(g.cloths.sku) === String(cur.sku) || seen.has(String(g.cloths.sku))) continue;
+          seen.set(String(g.cloths.sku), g.cloths); took += 1;
+        }
+      }
+    }
+    if (seen.size >= Math.min(want, 6)) break;
+  }
+  return Array.from(seen.values()).slice(0, want).map(num);
+}
+
 // One line a model can read: code, what it is, and the price per metre.
 const clothLine = (c) => c.sku + ' | ' + (c.tier ? '[' + c.tier + '] ' : '') + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
@@ -248,4 +307,4 @@ function clothCard(c, garment, cfg) {
   return card;
 }
 
-module.exports = { loadPricing, loadTiers, tierOf, stepAllowed, landedFromLoose, garmentPrice, priceEdge, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard };
+module.exports = { loadPricing, loadTiers, tierOf, stepAllowed, landedFromLoose, garmentPrice, priceEdge, clothRow, syncCloth, loadVocab, candidates, clothLine, clothCard, clothBySku, shiftPool };

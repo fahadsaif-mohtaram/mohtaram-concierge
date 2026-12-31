@@ -27,6 +27,14 @@ function renderPrompt(look) {
   return HEAD + parts.join('; ').slice(0, 1400) + '.' + TAIL;
 }
 
+// A redraw of a picture already drawn: the same man and garments, one cloth changed. The reference is the earlier picture.
+function shiftPrompt(names, cloth, detail) {
+  const what = names.map(plain).filter(Boolean).join(' and ') || 'main garment';
+  return 'Fashion lookbook photograph. Keep everything from the reference image: the same man, face, hair, pose, framing, wall, floor and daylight, and the same garments with the same cut, length and silhouette. ' +
+    'Change only the cloth of the ' + what.slice(0, 160) + ': it is now ' + plain(cloth).slice(0, 200) + (detail ? ' (' + plain(detail).slice(0, 120) + ')' : '') +
+    '. Do not add or remove any garment or accessory, and do not change any other garment.' + TAIL;
+}
+
 // Starts one image and waits for it. Returns { url, cost } or throws with a short reason.
 async function drawWithFlora(key, cfg, prompt, idem, fetchImpl, pause, maxWait) {
   const headers = { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', 'Idempotency-Key': idem };
@@ -96,4 +104,4 @@ function pictureCopy(url, width) {
   return /^https:\/\/media\.flora\.ai\//.test(url) && !url.includes('?') ? url + '?tr=w-' + width + ',f-jpg' : url;
 }
 
-module.exports = { renderLook, renderPrompt, loadRenderSettings, pictureCopy };
+module.exports = { renderLook, renderPrompt, loadRenderSettings, pictureCopy, drawWithFlora, shiftPrompt };

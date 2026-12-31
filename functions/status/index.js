@@ -4,6 +4,9 @@
 const catalyst = require('zcatalyst-sdk-node');
 const { cors, sendJson } = require('./http');
 
+// A client may ask to see a look one step quieter or bolder; this many redraws per consultation (a failed one does not count).
+const SHIFT_MAX = 2;
+const SHIFT_STALE = 6 * 60 * 1000; // a redraw silent for this long has died
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // Queue a background job on the "work" function (see start/index.js for why the fallback exists).
@@ -42,15 +45,65 @@ module.exports = async (req, res) => {
     const events = (rows || []).map((r) => r.run_events).filter(Boolean);
 
     const out = { run_ref: runRef, status: run.status, progress: [], looks: [], trace: [], reading: null, questions_for_fahad: [], renders: {} };
+    const shiftBy = {};
     for (const ev of events) {
       if (ev.kind === 'progress') out.progress.push({ step: ev.step, line: ev.line, at: ev.CREATEDTIME });
       else if (ev.kind === 'look') { const v = parse(ev.detail); if (v) out.looks.push(v); }
       else if (ev.kind === 'trace') { const v = parse(ev.detail); if (v) out.trace = out.trace.concat(v); }
       else if (ev.kind === 'reading') { const v = parse(ev.detail); if (v) { out.reading = v.reading; out.gates = v.gates; out.frame = v.frame; } }
       else if (ev.kind === 'questions') { const v = parse(ev.detail); if (v) out.questions_for_fahad = v; }
+      else if (ev.kind === 'shift') { const v = parse(ev.detail); if (v && Number.isInteger(v.n)) shiftBy[v.n] = Object.assign(shiftBy[v.n] || {}, v); }
       else if (ev.kind === 'render') { const v = parse(ev.detail); if (v && Number.isInteger(v.index)) out.renders[v.index] = v.url ? { status: v.status, url: v.url } : { status: v.status }; }
     }
     if (run.status === 'failed') out.error = 'The stylist could not finish this run.';
+
+    // Redraws so far, oldest first. The page shows them as versions of the look.
+    const list = Object.keys(shiftBy).map(Number).sort((a, b) => a - b).map((k) => {
+      const s = shiftBy[k];
+      const stale = s.t && Date.now() - s.t > SHIFT_STALE;
+      let st = s.status;
+      if (stale && (st === 'queued' || st === 'working')) st = 'failed';
+      if (stale && st === 'drawing') st = 'done';
+      const o = { n: s.n, index: s.index, dir: s.dir, from: s.from || 0, status: st };
+      if ((st === 'drawing' || st === 'done') && s.look) { o.look = s.look; if (st === 'done' && s.url) o.url = s.url; }
+      if (st === 'failed') o.code = s.code || 'error';
+      return o;
+    });
+    const busy = list.some((s) => s.status === 'queued' || s.status === 'working' || s.status === 'drawing');
+    const left = Math.max(0, SHIFT_MAX - list.filter((s) => s.status !== 'failed').length);
+    out.shifts = { max: SHIFT_MAX, left, list };
+
+    // ?shift=<look>&dir=quiet|bold&from=<n>: redraw look <look> one step quieter or bolder, starting from version n (0 = as first shown).
+    const shiftText = url.searchParams.get('shift');
+    if (shiftText !== null && run.status === 'done') {
+      const idx = Number(shiftText);
+      const dir = url.searchParams.get('dir');
+      const from = Number(url.searchParams.get('from') || 0);
+      const baseOk = Number.isInteger(idx) && !!out.looks[idx] && Number.isInteger(from) &&
+        (from === 0 || list.some((s) => s.n === from && s.index === idx && s.look));
+      if (!baseOk || (dir !== 'quiet' && dir !== 'bold')) out.shift_error = 'bad';
+      else if (busy) out.shift_error = 'busy';
+      else if (left < 1) out.shift_error = 'limit';
+      else {
+        const n = list.length ? list[list.length - 1].n + 1 : 1;
+        const events = app.datastore().table('run_events');
+        const row = (status, more) => events.insertRow({ run_ref: runRef, kind: 'shift', step: status,
+          detail: JSON.stringify(Object.assign({ n, index: idx, dir, from, status, t: Date.now() }, more || {})) });
+        await row('queued');
+        try {
+          await submitJob(app, {
+            job_name: 'shift_' + runRef.slice(0, 8) + '_' + n, jobpool_name: 'stylist',
+            target_type: 'Function', target_name: 'work', params: { run_ref: runRef, action: 'shift', n: String(n) }
+          });
+          list.push({ n, index: idx, dir, from, status: 'queued' });
+          out.shifts.left = left - 1;
+          out.shift = n;
+        } catch (e) {
+          await row('failed', { code: 'error', why: 'the job could not be queued' });
+          out.shift_error = 'error';
+        }
+      }
+    }
 
     // ?pick=<n>: the client chose look n. Save it once per change and tell the atelier in the background.
     // &rec=1: he did not choose it himself; he asked us to recommend one and this is the look we showed.

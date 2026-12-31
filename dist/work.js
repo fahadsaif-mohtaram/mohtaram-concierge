@@ -121,6 +121,19 @@ For each piece you are given the cloths that answered your brief. For the main p
 Return ONLY a JSON object, no prose around it:
 {"choices": [{"look": 0, "piece": 0, "sku": "", "cloth": ""}], "step_ups": [{"look": 0, "sku": "", "caption": ""}]}`;
 
+// A redraw: the client has a look in front of him and asks for it one step quieter or one step bolder.
+const SHIFTER = `You are the Mohtaram Concierge stylist, the working method of Fahad Saif. A client has one of your looks in front of him and has asked to see it one step QUIETER or one step BOLDER. You change one thing only: the cloth of the piece named. The cut, the other pieces and the occasion stay as they are.
+- You are given the look, the piece and its present cloth, the direction, and the cloths from the atelier's cloth book you may choose from.
+- Choose the cloth that is one clear step in that direction from the present cloth, never the extreme of the list: a step he can see at a glance and can still wear to the same occasion. Quieter means plainer, darker or closer in tone. Bolder means more pattern, more contrast or more colour.
+- It must still flatter him and still sit with the other pieces of the look: when two patterns meet, vary their kind and scale and let only one be bold.
+- Use only a code from the list. If nothing in the list is a true step in that direction, give "" as the code.
+- "cloth": how you describe the chosen cloth to him in 12 words or fewer, in plain British English: colour, weave or pattern, fibre. No code and no mill name in it. For a kameez shalwar or a kurta, begin it with "Fine imported".
+- "title": the look's new title, 6 words or fewer, in the manner of the present title.
+- "why": one or two sentences to him, as "you", on what the look now does for him. No price and no superlatives.
+- "changed": one short sentence on what changed from the look he had, for example "The plain grey gives way to a fine chalk stripe."
+Return ONLY a JSON object, no prose around it:
+{"sku": "", "cloth": "", "title": "", "why": "", "changed": ""}`;
+
 // The cloth book: reading it from the shop, keeping it in the Data Store, finding candidates for a look, and pricing.
 // Source: the shop's own public product list in its Pakistan market (base PKR prices), which the weekly cloth sync keeps current.
 
@@ -356,6 +369,65 @@ async function candidates(app, brief, vocab, band, want, leadLoose) {
   return Array.from(seen.values()).map((c) => Object.assign(c, { loose: Number(c.loose) || 0, weight: Number(c.weight) || 0 }));
 }
 
+// ---------- a quieter or a bolder cloth for a piece already chosen ----------
+// How loud a pattern reads, from none to most. A pattern word not listed here counts as 1.
+const LADDER = { Plain: 0, Textured: 1, Herringbone: 1, Stripe: 2, Check: 2, Houndstooth: 2, 'Jacquard & Dobby': 2, Print: 3 };
+const SOBER = ['Navy', 'Grey', 'Black', 'Blue', 'Brown'];
+const num = (c) => Object.assign(c, { loose: Number(c.loose) || 0, weight: Number(c.weight) || 0 });
+
+async function clothBySku(app, sku, vocab) {
+  const s = safe(sku);
+  if (!s) return null;
+  try {
+    const got = await app.zcql().executeZCQLQuery('SELECT ' + COLS + (vocab && vocab.tiers ? ', tier' : '') + " FROM cloths WHERE sku = '" + s + "'");
+    const c = got && got[0] && got[0].cloths;
+    return c ? num(c) : null;
+  } catch (e) { return null; }
+}
+
+// Cloths one could step to from `cur` in direction dir ('quiet' or 'bold'): the same kind of cloth, the same price band,
+// a quieter or a louder kind of pattern. Quieter keeps to his own colours and the sober ones; bolder is half in his own colours, half in any.
+async function shiftPool(app, cur, dir, vocab, leadLoose, want) {
+  const level = LADDER[cur.pattern] === undefined ? 1 : LADDER[cur.pattern];
+  const rank = (p) => (LADDER[p] === undefined ? 1 : LADDER[p]);
+  const patterns = vocab.patterns.filter((p) => (dir === 'bold' ? (level >= 2 ? rank(p) >= 2 : rank(p) > level) : (level === 0 ? rank(p) === 0 : rank(p) < level)));
+  if (!patterns.length) return [];
+  const lead = Math.round(Number(leadLoose) || 0);
+  let price;
+  if (cur.kind === 'shirting') price = 'loose > 0' + (vocab.tiers && cur.tier ? " AND tier = '" + safe(cur.tier) + "'" : '');
+  else if (lead && cur.loose <= lead) price = 'loose > 0 AND loose <= ' + lead;
+  else price = 'loose >= ' + Math.round(cur.loose * 0.7) + ' AND loose <= ' + Math.round(cur.loose * 1.3);
+  const base = ["kind = '" + safe(cur.kind) + "'", price, '(' + patterns.map((p) => "pattern = '" + safe(p) + "'").join(' OR ') + ')'];
+  const own = String(cur.colour || '').split(/\s*,\s*/).map(safe).filter((c) => vocab.colours.includes(c));
+  const sets = dir === 'bold' ? [own, []] : [Array.from(new Set(own.concat(SOBER.filter((c) => vocab.colours.includes(c)))))];
+  const near = cur.weight ? 'weight >= ' + (cur.weight - 60) + ' AND weight <= ' + (cur.weight + 60) : '';
+  const cols = COLS + (vocab.tiers ? ', tier' : '');
+  const seen = new Map();
+  for (const w of (near ? [near, ''] : [''])) {
+    for (const set of sets) {
+      const where = base.slice();
+      if (set.length) where.push('(' + set.map((c) => "colour LIKE '*" + c + "*'").join(' OR ') + ')');
+      if (w) where.push(w);
+      const share = Math.ceil(want / sets.length);
+      const pivot = Math.floor(Math.random() * 1000);
+      let took = 0;
+      for (const side of ['rnd >= ' + pivot, 'rnd < ' + pivot]) {
+        if (took >= share) break;
+        let got = [];
+        try {
+          got = await app.zcql().executeZCQLQuery('SELECT ' + cols + ' FROM cloths WHERE ' + where.concat(side).join(' AND ') + ' ORDER BY rnd LIMIT 0, ' + share);
+        } catch (e) { got = []; }
+        for (const g of (Array.isArray(got) ? got : [])) {
+          if (!g.cloths || took >= share || String(g.cloths.sku) === String(cur.sku) || seen.has(String(g.cloths.sku))) continue;
+          seen.set(String(g.cloths.sku), g.cloths); took += 1;
+        }
+      }
+    }
+    if (seen.size >= Math.min(want, 6)) break;
+  }
+  return Array.from(seen.values()).slice(0, want).map(num);
+}
+
 // One line a model can read: code, what it is, and the price per metre.
 const clothLine = (c) => c.sku + ' | ' + (c.tier ? '[' + c.tier + '] ' : '') + [c.collection, c.fabric, c.pattern, c.shade || c.colour, c.weight ? c.weight + ' g' : '', c.composition].filter(Boolean).join(', ') + ' | Rs ' + c.loose + ' a metre';
 // What the client and the atelier see for a chosen cloth.
@@ -396,6 +468,14 @@ function renderPrompt(look) {
     return plain(p.piece) + ': ' + plain(p.cloth) + (f && f.detail ? ' (' + plain(f.detail) + ')' : '') + (p.cut ? ', ' + plain(p.cut) : '');
   }).filter((t) => t.length > 3);
   return HEAD + parts.join('; ').slice(0, 1400) + '.' + TAIL;
+}
+
+// A redraw of a picture already drawn: the same man and garments, one cloth changed. The reference is the earlier picture.
+function shiftPrompt(names, cloth, detail) {
+  const what = names.map(plain).filter(Boolean).join(' and ') || 'main garment';
+  return 'Fashion lookbook photograph. Keep everything from the reference image: the same man, face, hair, pose, framing, wall, floor and daylight, and the same garments with the same cut, length and silhouette. ' +
+    'Change only the cloth of the ' + what.slice(0, 160) + ': it is now ' + plain(cloth).slice(0, 200) + (detail ? ' (' + plain(detail).slice(0, 120) + ')' : '') +
+    '. Do not add or remove any garment or accessory, and do not change any other garment.' + TAIL;
 }
 
 // Starts one image and waits for it. Returns { url, cost } or throws with a short reason.
@@ -470,6 +550,7 @@ function pictureCopy(url, width) {
 // work: the background job (up to 15 minutes).
 // 1. A new run: style card in, looks and designer's notes out. Then the atelier is told: a lead in Zoho CRM and an email.
 // 2. action "pick": the client chose a look; the lead and the atelier are told.
+// 3. action "shift": the client asked to see a look one step quieter or bolder; one cloth is changed, re-priced and redrawn.
 // No cloth lookup, no prices, no renders yet.
 const catalyst = require('zcatalyst-sdk-node');
 const EDGE = ' (at a rounding edge: Zoho may say one step less)';
@@ -894,6 +975,148 @@ async function runPick(app, runRef, fetchImpl, pause, maxWait) {
   }
 }
 
+// ---------- a redraw: the same look, one step quieter or bolder ----------
+// The piece whose cloth carries the look, in this order of preference.
+const SHIFT_ORDER = ['sherwani', 'suit3', 'suit2', 'coat', 'jacket', 'waistcoat', 'kameez_shalwar', 'kurta', 'shirt', 'trouser'];
+
+// status queued the redraw as a run_events row (kind "shift", number n). Each step is written as another row, which the page reads:
+// working, then drawing (the new look is ready, its picture is not), then done; or failed, with code "none" when the book
+// holds nothing in that direction. A failed redraw does not count towards the client's two.
+async function runShift(app, runRef, n, fetchImpl, pause, maxWait) {
+  const zcql = app.zcql();
+  const rows = await zcql.executeZCQLQuery(
+    "SELECT kind, detail, CREATEDTIME FROM run_events WHERE run_ref = '" + runRef + "' ORDER BY CREATEDTIME ASC LIMIT 0, 200");
+  const looks = [];
+  const shifts = {};
+  const pics = {};
+  let reading = '';
+  for (const r of (rows || [])) {
+    const ev = r.run_events;
+    if (!ev) continue;
+    let v = null;
+    try { v = JSON.parse(ev.detail); } catch (e) { v = null; }
+    if (!v) continue;
+    if (ev.kind === 'look') looks.push(v);
+    else if (ev.kind === 'render' && v.url) pics[v.index] = v.url;
+    else if (ev.kind === 'reading') reading = String(v.reading || '');
+    else if (ev.kind === 'shift' && Number.isInteger(v.n)) shifts[v.n] = Object.assign(shifts[v.n] || {}, v);
+  }
+  const me = shifts[n];
+  if (!me || me.status !== 'queued') return; // unknown, or already taken up
+  const from = Number(me.from) || 0;
+  const events = app.datastore().table('run_events');
+  const note = (status, more) => events.insertRow({ run_ref: runRef, kind: 'shift', step: status,
+    detail: clip(JSON.stringify(Object.assign({ n, index: me.index, dir: me.dir, from, status, t: Date.now() }, more || {}))) });
+  const fail = async (why, code) => { await note('failed', { why: String(why).slice(0, 160), code: code || 'error' }); };
+  const word = me.dir === 'bold' ? 'bolder' : 'more conservative';
+  await note('working');
+  let look = null;
+  let base = null;
+  let ti = -1;
+  let url = '';
+  const notes = [];
+  try {
+    base = from ? (shifts[from] && shifts[from].look) : looks[me.index];
+    if (!base) return await fail('no look to start from');
+    const cfg = await loadPricing(app);
+    const vocab = await loadVocab(app);
+    if (!vocab) return await fail('no cloth book', 'none');
+    const pieces = Array.isArray(base.pieces) ? base.pieces : [];
+    for (const g of SHIFT_ORDER) { ti = pieces.findIndex((p) => p && p.fabric && p.fabric.sku && p.garment === g); if (ti >= 0) break; }
+    if (ti < 0) ti = pieces.findIndex((p) => p && p.fabric && p.fabric.sku);
+    if (ti < 0) return await fail('no cloth to change', 'none');
+    const target = pieces[ti];
+    const cur = await clothBySku(app, target.fabric.sku, vocab);
+    if (!cur) return await fail('the present cloth is no longer in the book', 'none');
+    const leadLoose = cfg && cfg.lead_landed && cfg.loose_multiple ? cfg.lead_landed * cfg.loose_multiple : 0;
+    const pool = await shiftPool(app, cur, me.dir, vocab, leadLoose, 16);
+    if (!pool.length) return await fail('nothing ' + word + ' in the book for this piece', 'none');
+    const lines = ['The client, in your words: ' + reading, '',
+      'THE LOOK: ' + (base.title || '') + '. ' + (base.why || ''),
+      pieces.map((p, i) => '  ' + (i === ti ? 'PIECE TO CHANGE: ' : 'Piece: ') + (p.piece || '') + ': ' + (p.cloth || '') + (p.cut ? '. Cut: ' + p.cut : '')).join('\n'), '',
+      'ITS PRESENT CLOTH: ' + clothLine(cur), '',
+      'HE ASKS FOR: one step ' + (me.dir === 'bold' ? 'BOLDER' : 'QUIETER') + '.', '',
+      'CLOTHS YOU MAY CHOOSE FROM:'].concat(pool.map((c) => '  ' + clothLine(c)));
+    const usage = { input: 0, output: 0, tries: 0 };
+    const pick = await askClaude({ system: SHIFTER, user: lines.join('\n') + '\nReturn the JSON object only.', maxTokens: 800,
+      check: (a) => { if (typeof a.sku !== 'string') throw new Error('The stylist named no cloth.'); } }, fetchImpl, usage, 2000);
+    const c = pool.find((x) => x.sku === String(pick.sku || ''));
+    if (!c) return await fail('the stylist found no true step ' + word + ' among ' + pool.length + ' cloths', 'none');
+
+    look = JSON.parse(JSON.stringify(base));
+    const oldSku = target.fabric.sku;
+    const names = [];
+    look.pieces.forEach((p, i) => {
+      if (!(p && p.fabric && p.fabric.sku === oldSku)) return;
+      p.fabric = clothCard(c, p.garment, cfg);
+      if (i === ti) p.cloth = String(pick.cloth || p.fabric.name || '').slice(0, 160);
+      names.push(String(p.piece || '').slice(0, 40));
+    });
+    look.title = String(pick.title || base.title || '').slice(0, 80);
+    look.why = String(pick.why || base.why || '').slice(0, 400);
+    look.step_ups = [];
+    look.total = look.pieces.filter((p) => p.fabric && p.fabric.price > 0).reduce((t, p) => t + p.fabric.price, 0);
+    look.unpriced = look.pieces.filter((p) => p.fabric && !(p.fabric.price > 0)).length;
+    look.shift = { n, dir: me.dir, from, changed: String(pick.changed || '').slice(0, 200) };
+    await note('drawing', { look });
+    notes.push('cloth ' + oldSku + ' to ' + c.sku + ' (in ' + usage.input + ', out ' + usage.output + ')');
+
+    const key = String(process.env.FLORA_API_KEY || '').trim();
+    const rcfg = await loadRenderSettings(app);
+    if (key && rcfg) {
+      const before = from ? shifts[from].url : pics[me.index];
+      try {
+        const done = before
+          ? await drawWithFlora(key, Object.assign({}, rcfg, { reference: before }), shiftPrompt(names, look.pieces[ti].cloth, look.pieces[ti].fabric.detail), runRef + '-s' + n, fetchImpl, pause, maxWait)
+          : await drawWithFlora(key, rcfg, renderPrompt(look), runRef + '-s' + n, fetchImpl, pause, maxWait);
+        url = done.url;
+        notes.push('drawn' + (done.cost ? ' ($' + done.cost.toFixed(2) + ')' : ''));
+      } catch (e) { notes.push('picture failed: ' + String((e && e.message) || e).slice(0, 80)); }
+    }
+    await note('done', url ? { look, url } : { look });
+  } catch (e) {
+    if (!look) return await fail(String((e && e.message) || e));
+    await note('done', { look }); // the look stands; only its picture is missing
+    notes.push('picture failed: ' + String((e && e.message) || e).slice(0, 80));
+  }
+
+  // Tell the atelier. A failure here is recorded on the run, never shown to the client.
+  try {
+    const found = await zcql.executeZCQLQuery(
+      "SELECT ROWID, client_name, whatsapp, city, lead_id, follow_up FROM runs WHERE run_ref = '" + runRef + "'");
+    const row = found && found[0] && found[0].runs;
+    if (!row) return;
+    const piece = look.pieces[ti];
+    const f = piece.fabric;
+    const full = url ? pictureCopy(url, 1600) : '';
+    let headers = null;
+    try { headers = await crmHeaders(app); } catch (e) { notes.push('crm not connected'); }
+    if (headers && row.lead_id) {
+      try {
+        const got = await crm(fetchImpl, headers, 'GET', '/Leads/' + row.lead_id + '?fields=Design_Details');
+        const old = (got && got.data && got.data[0] && got.data[0].Design_Details) || '';
+        await crm(fetchImpl, headers, 'PUT', '/Leads/' + row.lead_id, { data: [{
+          Design_Details: ((old ? old + '\n' : '') + 'Asked for a ' + word + ' version of "' + (base.title || '') + '"; shown: ' + look.title + ' (' + (piece.piece || '') + ' in ' +
+            (piece.cloth || '') + ', cloth ' + f.sku + (f.price ? ', ' + rupees(f.price) : '') + '), ' + today() + '.' + (full ? ' Picture: ' + full : '')).slice(-2000)
+        }], trigger: [] });
+        notes.push('on lead');
+      } catch (e) { notes.push('not on lead: ' + String((e && e.message) || e).slice(0, 60)); }
+    }
+    const wa = String(row.whatsapp || '').replace(/\D/g, '');
+    const html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;color:#2d2d2d;max-width:640px"><p><b>' + esc(row.client_name || 'A client') +
+      '</b> asked the Concierge stylist for a ' + word + ' version of <b>' + esc(base.title || 'his look') + '</b>, and was shown: <b>' + esc(look.title) + '</b>.</p>' +
+      (look.shift.changed ? '<p>' + esc(look.shift.changed) + '</p>' : '') +
+      '<p>' + esc(piece.piece || '') + ': ' + esc(piece.cloth || '') + '<br>Cloth <a href="' + esc(f.url) + '">' + esc(f.sku) + '</a>, ' + esc(f.name) + RANGE(f.tier) +
+      (f.price ? '<br>' + rupees(f.price) + (f.edge ? EDGE : '') : '') + (look.total ? '<br>The look, made to measure: ' + rupees(look.total) + (look.unpriced ? ' (' + look.unpriced + ' more priced at consultation)' : '') : '') + '</p>' +
+      (url ? '<p><a href="' + esc(full) + '"><img src="' + esc(pictureCopy(url, 900)) + '" width="420" alt="The look, redrawn" style="max-width:100%;height:auto;border:0"></a></p><p><a href="' + esc(full) + '">Open the picture</a>' : '<p>No picture was drawn for this version.') +
+      (wa ? ' &nbsp;·&nbsp; <a href="https://wa.me/' + wa + '">Message the client on WhatsApp</a>' : '') +
+      (row.lead_id ? ' &nbsp;·&nbsp; <a href="https://crm.zoho.com/crm/tab/Leads/' + esc(row.lead_id) + '">Open the lead in Zoho CRM</a>' : '') + '</p>' +
+      '<p style="color:#777;font-size:12px">' + esc([row.whatsapp, row.city].filter(Boolean).join(' · ')) + ' · Run ' + esc(runRef) + ' · redraw ' + n + ' of 2. A rendered visualisation, not a photograph.</p></div>';
+    notes.push(await sendMail(app, fetchImpl, headers, row.lead_id, 'Concierge stylist: ' + (row.client_name || 'a client') + ' asked for a ' + word + ' version: "' + look.title + '"', html));
+    await app.datastore().table('runs').updateRow({ ROWID: row.ROWID, follow_up: ((row.follow_up ? row.follow_up + ' | ' : '') + 'redraw ' + n + ' ' + me.dir + ': ' + notes.join('; ')).slice(-245) });
+  } catch (ignore) { /* the client has his redraw; only the note to the atelier is lost */ }
+}
+
 async function run(app, runRef, fetchImpl, wait) {
   const events = app.datastore().table('run_events');
   const runsTable = app.datastore().table('runs');
@@ -972,6 +1195,7 @@ module.exports = async (jobData, context) => {
       return context.closeWithSuccess();
     }
     if (params.action === 'pick') await runPick(app, runRef, fetch);
+    else if (params.action === 'shift') await runShift(app, runRef, Number(params.n), fetch);
     else await run(app, runRef, fetch);
     context.closeWithSuccess();
   } catch (e) {
@@ -981,6 +1205,7 @@ module.exports = async (jobData, context) => {
 };
 module.exports.run = run;
 module.exports.runPick = runPick;
+module.exports.runShift = runShift;
 module.exports.renderPrompt = renderPrompt;
 module.exports.loadRenderSettings = loadRenderSettings;
 module.exports.extractJson = extractJson;
